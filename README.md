@@ -145,7 +145,7 @@ helpers). Conventions and code style are documented in `AGENTS.md`.
   always "active" — Chromium's Linux idle query needs either X11's XScreenSaver
   extension (we run the Wayland ozone backend) or an
   `org.freedesktop.ScreenSaver` owner on the session bus, and this session has
-  neither. `awayOnSystemIdle` on its own therefore never fires and Teams shows
+  neither. `idleDetection.setAwayOnIdle` on its own therefore never fires and Teams shows
   you green all night. The fix is upstream's `idleDetection.forceState`
   (`config/teams-for-linux/config.json`), where the app polls a state file
   instead. `teams-presence-watcher.service` (step 32) writes that file every

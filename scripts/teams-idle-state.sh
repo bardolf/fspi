@@ -10,7 +10,7 @@ set -euo pipefail
 # the idle state, and under sway that answer is always "active" — Chromium's
 # Linux idle query needs either X11's XScreenSaver extension (we run the
 # Wayland ozone backend) or an org.freedesktop.ScreenSaver owner on the session
-# bus, and nothing in this session owns that name. So `awayOnSystemIdle` alone
+# bus, and nothing in this session owns that name. So `idleDetection.setAwayOnIdle` alone
 # never fires and Teams stays green all night. teams-for-linux's answer is
 # `idleDetection.forceState`, where the app polls this file instead and only
 # falls back to powerMonitor when the file is absent.
@@ -20,8 +20,8 @@ set -euo pipefail
 # cannot work for the flatpak: the sandbox gets a private /tmp, so anything
 # written there by the host is invisible to the app. $HOME is shared both ways.
 #
-# The app polls every appIdleTimeoutCheckInterval (10s) while it thinks we are
-# active and every appActiveCheckInterval (2s) while it thinks we are idle, so
+# The app polls every idleDetection.checkInterval.detectIdle (10s) while it thinks we are
+# active and every checkInterval.detectActive (2s) while it thinks we are idle, so
 # Away lags the file by up to ~10s. How long Teams then takes to publish the
 # change to everyone else is Microsoft's side and not ours: a quick there-and-
 # back measured ~8s, a return from a multi-minute Away took about a minute.
