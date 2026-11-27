@@ -176,6 +176,7 @@ bindsym Mod1+Shift+Tab focus prev sibling
   bindsym $mod+v exec wtype -M shift -k Insert
 
   # Clipboard history (rofi picker over clipman's history; Delete removes an entry)
+  # ?: Clipboard history (Delete removes an entry)
   bindsym Ctrl+$mod+v exec ~/scripts/clipboard_history.sh
 
   # Switch the current container between different layout styles
@@ -187,6 +188,7 @@ bindsym Mod1+Shift+Tab focus prev sibling
   bindsym $mod+f fullscreen
 
   # Toggle the current focus between tiling and floating mode
+  # ?: Window: floating on/off
   bindsym $mod+Shift+p floating toggle
 
   # Swap focus between the tiling area and the floating area
@@ -202,10 +204,12 @@ bindsym Mod1+Shift+Tab focus prev sibling
   # You can send windows there and get them back later.
 
   # Move the currently focused window to the scratchpad
+  # ?: Scratchpad: hide window there
   bindsym $mod+Shift+minus move scratchpad
 
   # Show the next scratchpad window or hide the focused scratchpad window.
   # If there are multiple scratchpad windows, this command cycles through them.
+  # ?: Scratchpad: show / cycle / hide again
   bindsym $mod+minus scratchpad show
 
 #
@@ -221,6 +225,7 @@ mode "resize" {
   bindsym Return mode "default"
   bindsym Escape mode "default"
 }
+# ?: Resize mode (arrows resize, Enter/Esc leave)
 bindsym $mod+r mode "resize"
 
 #
@@ -230,12 +235,19 @@ bindsym $mod+r mode "resize"
 # /usr/share/sway/config.d/65-mode-passthrough.conf (sway-config-fedora) —
 # nedefinovat znovu, duplicitní bindsym vyvolá swaynag "errors in your config".
 #
+# ?: [$mod+Pause] Passthrough mode for VNC: all keys go to the window (again to leave)
 
 
 bindsym $mod+l exec ~/.local/bin/swaylock-effects -C ~/.config/swaylock/effects.conf
 
 # Show current Spotify track in a notification
+# ?: Now playing (Spotify) notification
 bindsym $mod+slash exec ~/scripts/current_player_metadata.sh
+
+# Cheat sheet of the rarely used bindings: every binding annotated with a
+# "# ?: description" comment line right above it (see scripts/sway-cheatsheet.sh).
+# --to-code: the physical ?/ key, so it works on the CZ layout too.
+bindsym --to-code $mod+Shift+slash exec ~/scripts/sway-cheatsheet.sh
 
 # Dismiss the latest notification
 bindsym $mod+comma exec dunstctl close
