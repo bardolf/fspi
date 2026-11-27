@@ -1,0 +1,160 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+STEP_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+PROJECT_ROOT=$(cd "$STEP_DIR/../.." && pwd)
+source "$PROJECT_ROOT/lib/logging.sh"
+source "$PROJECT_ROOT/lib/utils.sh"
+
+log_info "Optional: Matrix Cam (webcam -> digital rain -> v4l2loopback virtual camera)"
+
+LABEL="Matrix Cam"
+
+# --- Packages ---
+PACKAGES=(
+  # RPM Fusion. akmod, ne kmod: modul se sám přestaví po každém updatu jádra
+  # (akmods.service při bootu). Secure Boot je tu vypnutý, podpis se neřeší.
+  akmod-v4l2loopback
+  ffmpeg
+  python3-numpy
+  python3-pillow
+  # Rozmazání pozadí: segmentace postavy (~1 ms na snímek na CPU).
+  python3-onnxruntime
+  # Půlšířková katakana pro znaky deště; bez ní skript spadne na samé číslice.
+  google-noto-sans-mono-cjk-vf-fonts
+  # v4l2-ctl --list-devices — ladění, kterou kameru aplikace vidí.
+  v4l-utils
+  libnotify
+)
+
+for pkg in "${PACKAGES[@]}"; do
+  ensure_package "$pkg"
+done
+
+# --- Trap: akmods -> kernel-devel-matched -> half of the newest kernel ---
+# akmods vyžaduje kernel-devel-matched bez verze, takže když běžící jádro není
+# nejnovější v repu, dnf přitáhne kernel-core (+ modules-core) toho nejnovějšího
+# — ale bez kernel-modules. To se stane výchozím pro boot a nastartuje bez
+# amdgpu, zvuku a dalších ovladačů. Doplníme každé takové jádro na celé.
+want_extra=false
+rpm -q kernel-modules-extra &>/dev/null && want_extra=true
+while read -r kver; do
+  if rpm -q "kernel-modules-$kver" &>/dev/null; then
+    log_debug "Kernel $kver is complete"
+    continue
+  fi
+  log_warn "kernel-core $kver is installed without kernel-modules (pulled in by kernel-devel-matched) — completing it"
+  pkgs=("kernel-$kver" "kernel-modules-$kver")
+  $want_extra && pkgs+=("kernel-modules-extra-$kver")
+  run_sudo dnf install -y "${pkgs[@]}"
+done < <(rpm -q --qf '%{VERSION}-%{RELEASE}.%{ARCH}\n' kernel-core)
+
+# --- Kernel module for the running kernel ---
+# Instalace akmodu spouští build na pozadí (posttrans); tady ho uděláme
+# synchronně, ať jde modul hned načíst. Když už ho pozadí stihlo, akmods jen
+# zahlásí, že je hotovo.
+if modinfo v4l2loopback &>/dev/null; then
+  log_debug "v4l2loopback kmod present for $(uname -r)"
+else
+  log_info "Building v4l2loopback kmod for $(uname -r) (akmods, takes a minute)"
+  run_sudo akmods --kernels "$(uname -r)" --akmod v4l2loopback
+  if ! modinfo v4l2loopback &>/dev/null; then
+    log_error "akmods did not produce v4l2loopback for $(uname -r)"
+    log_error "  Build log: /var/cache/akmods/v4l2loopback/"
+    exit 1
+  fi
+fi
+
+# --- Module options ---
+MODPROBE_SRC="$STEP_DIR/files/98-v4l2loopback.conf"
+MODPROBE_DEST=/etc/modprobe.d/98-v4l2loopback.conf
+options_changed=false
+
+if cmp -s "$MODPROBE_SRC" "$MODPROBE_DEST" 2>/dev/null; then
+  log_debug "Module options already up-to-date: $MODPROBE_DEST"
+else
+  log_info "Installing module options: $MODPROBE_DEST"
+  run_sudo install -m 644 -o root -g root "$MODPROBE_SRC" "$MODPROBE_DEST"
+  options_changed=true
+fi
+
+loopback_dev() {
+  local d
+  for d in /sys/class/video4linux/video*; do
+    if [[ -r "$d/name" && "$(<"$d/name")" == "$LABEL" ]]; then
+      echo "/dev/${d##*/}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Načtený modul se starými volbami (vendor default nebo starší verze našeho
+# souboru) je potřeba přenačíst — volby se čtou jen při modprobe.
+if dev=$(loopback_dev) && ! $options_changed; then
+  log_debug "Loopback device present: $dev ($LABEL)"
+else
+  if [[ -d /sys/module/v4l2loopback ]]; then
+    log_info "Reloading v4l2loopback with the new options"
+    if ! run_sudo modprobe -r v4l2loopback; then
+      log_error "v4l2loopback is in use — stop matrix-cam / close apps using it and re-run"
+      exit 1
+    fi
+  else
+    log_info "Loading v4l2loopback"
+  fi
+  run_sudo modprobe v4l2loopback
+  # udev potřebuje chvilku na vytvoření /dev uzlu
+  udevadm settle 2>/dev/null || true
+  if ! dev=$(loopback_dev); then
+    log_error "v4l2loopback loaded but no device labelled '$LABEL' appeared"
+    exit 1
+  fi
+  log_info "Loopback device ready: $dev ($LABEL)"
+fi
+
+# --- Background-blur model ---
+# MediaPipe selfie segmentation (landscape 144x256), ONNX build from the
+# onnx-community HF repo, Apache-2.0. Pinned revision + checksum; ~460 kB.
+MODEL_REV=2497d5bec26c626c7b3c4edc6e1fefc21b64f6c3
+MODEL_URL="https://huggingface.co/onnx-community/mediapipe_selfie_segmentation_landscape/resolve/$MODEL_REV/onnx/model.onnx"
+MODEL_SHA256=7a0adcfdb1715d3b0ff0f61486d8a181c33f4a208343a5abfccbc6540e872d24
+MODEL_DEST="$HOME/.local/share/matrix-cam/selfie_segmentation_landscape.onnx"
+
+if [[ -f "$MODEL_DEST" ]] && sha256sum --status -c <<<"$MODEL_SHA256  $MODEL_DEST"; then
+  log_debug "Segmentation model up-to-date: $MODEL_DEST"
+else
+  ensure_command curl
+  log_info "Downloading segmentation model: $MODEL_DEST"
+  mkdir -p "$(dirname "$MODEL_DEST")"
+  tmp=$(mktemp "$MODEL_DEST.XXXXXX")
+  if ! curl -fsSL -o "$tmp" "$MODEL_URL" || ! sha256sum --status -c <<<"$MODEL_SHA256  $tmp"; then
+    rm -f "$tmp"
+    log_error "Model download failed or checksum mismatch: $MODEL_URL"
+    exit 1
+  fi
+  mv -f "$tmp" "$MODEL_DEST"
+fi
+
+# --- Filter (~/scripts) + `matrix-cam` command (~/.local/bin, on PATH) ---
+mkdir -p "$HOME/scripts" "$HOME/.local/bin"
+ensure_file_copy "$STEP_DIR/matrix-cam.py" "$HOME/scripts/matrix-cam.py"
+ensure_file_copy "$STEP_DIR/matrix-cam-ctl.sh" "$HOME/.local/bin/matrix-cam"
+for f in "$HOME/scripts/matrix-cam.py" "$HOME/.local/bin/matrix-cam"; do
+  [[ -x "$f" ]] || chmod +x "$f"
+done
+
+# --- systemd user unit (on demand, deliberately not enabled) ---
+ensure_file_copy "$STEP_DIR/files/matrix-cam.service" "$HOME/.config/systemd/user/matrix-cam.service"
+systemctl --user daemon-reload
+
+# --- sway key bindings ---
+ensure_file_copy "$STEP_DIR/files/60-bindings-matrix-cam.conf" \
+  "$HOME/.config/sway/config.d/60-bindings-matrix-cam.conf"
+
+log_info "Optional Matrix Cam setup complete"
+log_info "  Reload sway:   swaymsg reload"
+log_info "  Start / stop:  matrix-cam on | matrix-cam off   (then pick \"$LABEL\" in the app)"
+log_info "  Keys:          \$mod+Shift+m rain on/off, \$mod+Ctrl+m downpour"
+log_info "  Tuning:        MATRIX_CAM_ARGS=\"...\" in ~/.config/matrix-cam/env (matrix-cam.py --help)"
+log_info "  Logs:          matrix-cam status / journalctl --user -u matrix-cam.service"

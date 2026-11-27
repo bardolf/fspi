@@ -191,6 +191,16 @@ helpers). Conventions and code style are documented in `AGENTS.md`.
   Windows 11 VM with 3D acceleration that installs itself unattended, VMware
   Tools and Autodesk Fusion included. Why VMware and not Wine/KVM, and the
   traps (btrfs NOCOW, `.vmem` without swap, host RAM): `vmware-win11-setup.md`.
+  `optional/matrix-cam/` adds a "Matrix Cam" virtual
+  camera: v4l2loopback (akmod) fed by a Python filter that mirrors the real
+  webcam, blurs the background (MediaPipe selfie segmentation via onnxruntime)
+  and overlays occasional Matrix digital rain. Start/stop is a deliberate
+  `matrix-cam on|off` (while on it holds the real camera, so apps must pick
+  "Matrix Cam"); the rain toggles on `$mod+Shift+m`, a downpour on `$mod+Ctrl+m`, and
+  `$mod+Alt+m` turns the whole picture into flowing code for a few seconds.
+  Installing the akmod pulls `kernel-devel-matched`, which drags in only the
+  core of the newest kernel when the running one is behind; `setup.sh`
+  completes such a kernel, otherwise it would boot without most drivers.
 - **RustDesk**: `steps/19b_rustdesk.sh` installs the upstream RPM but keeps the
   machine outgoing-only — it disables `rustdesk.service` from boot and sets
   RustDesk's own `stop-service` flag, so just opening the GUI does not register

@@ -1,0 +1,16 @@
+[Unit]
+Description=Matrix Cam: webcam with Matrix digital rain on the v4l2loopback device
+Documentation=file://%h/scripts/matrix-cam.py
+
+# On demand only (no [Install]): while running it holds the real camera.
+# Start/stop by hand with `matrix-cam on|off` (~/.local/bin/matrix-cam).
+[Service]
+Type=notify
+NotifyAccess=main
+# Optional filter options, e.g. MATRIX_CAM_ARGS="--blur 20 --rain-behind"
+# (see ~/scripts/matrix-cam.py --help); `matrix-cam off && matrix-cam on` to apply.
+Environment=MATRIX_CAM_ARGS=
+EnvironmentFile=-%h/.config/matrix-cam/env
+ExecStart=/usr/bin/python3 %h/scripts/matrix-cam.py $MATRIX_CAM_ARGS
+TimeoutStartSec=20
+Restart=no
