@@ -8,6 +8,7 @@ x-scheme-handler/claude-cli=claude-code-url-handler.desktop
 text/plain=code.desktop
 image/svg+xml=org.inkscape.Inkscape.desktop
 x-scheme-handler/jetbrains=jetbrainsd.desktop
+application/pdf=okularApplication_pdf.desktop
 
 [Added Associations]
 application/pdf=okularApplication_pdf.desktop;
