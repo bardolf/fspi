@@ -15,7 +15,10 @@ PACKAGES=(
   # RPM Fusion. akmod, ne kmod: modul se sám přestaví po každém updatu jádra
   # (akmods.service při bootu). Secure Boot je tu vypnutý, podpis se neřeší.
   akmod-v4l2loopback
-  ffmpeg
+  # Cesta, ne jméno balíku: stačí jakákoli binárka (MJPEG decode + v4l2 výstup
+  # má i Fedorí ffmpeg-free). `ffmpeg` z RPM Fusion koliduje s nainstalovaným
+  # ffmpeg-free a dnf bez --allowerasing skončí chybou.
+  /usr/bin/ffmpeg
   python3-numpy
   python3-pillow
   # Rozmazání pozadí: segmentace postavy (~1 ms na snímek na CPU).
