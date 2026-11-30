@@ -30,6 +30,8 @@ PACKAGES=(
   libreoffice
   grim
   slurp
+  # Nahrávání obrazovky — scripts/screen-record.sh ($mod+Shift+Print / $mod+Ctrl+Print).
+  wf-recorder
   jq
   yq
   wl-clipboard
