@@ -96,6 +96,10 @@
         "exec": "~/scripts/waybar/inhibitor.sh",
         "return-type": "json",
         "interval": 2,
+        // Klik stav neobnovuje sám (exec-on-event by běžel souběžně s toggle
+        // a ukázal starý stav), toggle po dokončení pošle SIGRTMIN+8.
+        "signal": 8,
+        "exec-on-event": false,
         "on-click": "~/scripts/waybar/inhibitor.sh toggle"
     },
     "tray": {

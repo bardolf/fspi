@@ -11,25 +11,34 @@
 # Uses systemd-inhibit to block handle-lid-switch and sleep. swayidle ignores
 # logind idle inhibitors, so the idle part is a guard in the timeout commands
 # of config/sway/config.d/90-swayidle.conf that calls `inhibitor.sh active`.
-# PID tracked via $XDG_RUNTIME_DIR/waybar-inhibitor.pid
+#
+# State is the running systemd-inhibit process itself (found by its --who),
+# not a PID file, so a stale file or a leaked second instance can't make the
+# icon lie. Toggle refreshes the module through WAYBAR_SIGNAL once the
+# process is really up or gone; the module has exec-on-event off, because
+# waybar would otherwise re-run the status at the same moment as the toggle
+# and show the old state until the next interval tick (clicks looked dead,
+# and a second click flipped it back).
 
-PID_FILE="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/waybar-inhibitor.pid"
+WHO="waybar-inhibitor"
+MATCH="^systemd-inhibit .*--who=$WHO( |$)"
+WAYBAR_SIGNAL=8 # "signal" of custom/inhibitor in config/waybar/config.jsonc
 
 # ============================================
 # Check if inhibitor is currently active
 # ============================================
 is_active() {
-  if [[ -f "$PID_FILE" ]]; then
-    local pid
-    pid=$(cat "$PID_FILE")
-    # Verify the process is still running
-    if kill -0 "$pid" 2>/dev/null; then
-      return 0
-    else
-      # Stale PID file — clean up
-      rm -f "$PID_FILE"
-    fi
-  fi
+  pgrep -u "$(id -u)" -f -- "$MATCH" >/dev/null
+}
+
+# Wait (max ~1 s) until is_active returns the wanted result (0 = on, 1 = off)
+wait_for_state() {
+  local want=$1
+  for _ in {1..20}; do
+    is_active
+    [[ $? -eq $want ]] && return 0
+    sleep 0.05
+  done
   return 1
 }
 
@@ -37,29 +46,21 @@ is_active() {
 # Start the inhibitor
 # ============================================
 start_inhibitor() {
-  if is_active; then
-    return 0
-  fi
-
-  systemd-inhibit \
+  # Own session, so it doesn't share the process group of waybar's on-click
+  setsid -f systemd-inhibit \
     --what=handle-lid-switch:sleep \
-    --who="waybar-inhibitor" \
+    --who="$WHO" \
     --why="User activated inhibitor" \
-    sleep infinity &
-
-  echo $! > "$PID_FILE"
+    sleep infinity </dev/null >/dev/null 2>&1
+  wait_for_state 0
 }
 
 # ============================================
-# Stop the inhibitor
+# Stop the inhibitor (every instance, a leaked one too)
 # ============================================
 stop_inhibitor() {
-  if [[ -f "$PID_FILE" ]]; then
-    local pid
-    pid=$(cat "$PID_FILE")
-    kill "$pid" 2>/dev/null
-    rm -f "$PID_FILE"
-  fi
+  pkill -u "$(id -u)" -f -- "$MATCH"
+  wait_for_state 1 || pkill -KILL -u "$(id -u)" -f -- "$MATCH"
 }
 
 # ============================================
@@ -71,6 +72,8 @@ toggle() {
   else
     start_inhibitor
   fi
+  pkill -RTMIN+"$WAYBAR_SIGNAL" -x waybar
+  return 0
 }
 
 # ============================================
