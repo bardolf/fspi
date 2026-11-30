@@ -56,13 +56,38 @@ done < <(rpm -q --qf '%{VERSION}-%{RELEASE}.%{ARCH}\n' kernel-core)
 # Instalace akmodu spouští build na pozadí (posttrans); tady ho uděláme
 # synchronně, ať jde modul hned načíst. Když už ho pozadí stihlo, akmods jen
 # zahlásí, že je hotovo.
+running_kver=$(uname -r)
 if modinfo v4l2loopback &>/dev/null; then
-  log_debug "v4l2loopback kmod present for $(uname -r)"
+  log_debug "v4l2loopback kmod present for $running_kver"
 else
-  log_info "Building v4l2loopback kmod for $(uname -r) (akmods, takes a minute)"
-  run_sudo akmods --kernels "$(uname -r)" --akmod v4l2loopback
+  # kernel-devel-matched přitáhne devel jen pro nejnovější jádro v repu. Když
+  # běžící jádro nejnovější není (update bez rebootu), doplníme jeho devel — ale
+  # jen pokud ho repo ještě má: updates drží jen poslední verzi, starší mizí.
+  # Jinak modul postavíme pro nejnovější jádro a je potřeba do něj rebootovat.
+  if ! rpm -q "kernel-devel-$running_kver" &>/dev/null; then
+    if [[ -n "$(dnf repoquery -q "kernel-devel-$running_kver" 2>/dev/null)" ]]; then
+      log_info "Installing kernel-devel-$running_kver (matches the running kernel)"
+      run_sudo dnf install -y "kernel-devel-$running_kver"
+    else
+      newest_kver=$(rpm -q --qf '%{VERSION}-%{RELEASE}.%{ARCH}\n' kernel-devel 2>/dev/null | sort -V | tail -1 || true)
+      log_error "kernel-devel-$running_kver is not installed and no longer in the repos"
+      if [[ "$newest_kver" == [0-9]* ]]; then
+        log_info "Building v4l2loopback kmod for $newest_kver instead (akmods, takes a minute)"
+        run_sudo akmods --kernels "$newest_kver" --akmod v4l2loopback || true
+        if modinfo -k "$newest_kver" v4l2loopback &>/dev/null; then
+          log_error "  v4l2loopback is built for $newest_kver — reboot into it, then re-run this setup"
+          log_error "  (if GRUB doesn't boot it by default: sudo grubby --set-default /boot/vmlinuz-$newest_kver)"
+        else
+          log_error "  Building it for $newest_kver failed too. Build log: /var/cache/akmods/v4l2loopback/"
+        fi
+      fi
+      exit 1
+    fi
+  fi
+  log_info "Building v4l2loopback kmod for $running_kver (akmods, takes a minute)"
+  run_sudo akmods --kernels "$running_kver" --akmod v4l2loopback
   if ! modinfo v4l2loopback &>/dev/null; then
-    log_error "akmods did not produce v4l2loopback for $(uname -r)"
+    log_error "akmods did not produce v4l2loopback for $running_kver"
     log_error "  Build log: /var/cache/akmods/v4l2loopback/"
     exit 1
   fi
