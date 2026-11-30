@@ -44,7 +44,8 @@ fspi/
 ├── audio-mic-setup.md  Webcam mic + BT earbuds; the dead-HFP-mic traps
 ├── luks-tang-setup.md  Network-bound LUKS unlock (clevis + tang on the NAS)
 ├── vmware-win11-setup.md   Windows 11 + Fusion in VMware Workstation (optional/vmware)
-└── fusion-wine-attempt.md  Autodesk Fusion under Wine on Sway — tried, unusable; the traps
+├── fusion-wine-attempt.md  Autodesk Fusion under Wine on Sway — tried, unusable; the traps
+└── laptop-suspend-drain.md  ThinkPad battery loss in sleep: measured, options, nothing applied
 ```
 
 Numbering convention for `steps/`: `00–09` base system, `10–19` tools built or
@@ -261,6 +262,12 @@ helpers). Conventions and code style are documented in `AGENTS.md`.
   is worth a try; and a static `ip=` on the cmdline is **not** the fix, because
   NetworkManager assumes the initrd-generated profile in the real root and that
   profile carries no DNS servers. Set up by hand; not deployed by `install.sh`.
+- **Laptop battery drain in sleep**: see `laptop-suspend-drain.md`. The ThinkPad
+  P14s Gen 6 AMD loses ~1.6 %/h (~0.9 W) with the lid closed. Sleep itself is
+  fine: the platform only has s2idle and reaches s0i3 for ~100 % of the time.
+  The only real fix is `suspend-then-hibernate`, which needs active swap
+  (against `steps/06_disable_swap.sh`) and an earlyoom change. Deliberately
+  not applied; the doc has the measurements and what applying it would take.
 - **Firewall zone is `public`, not `FedoraWorkstation`**: the `firewalld` package
   picks its config at install time from `VARIANT_ID` in `/etc/os-release`, and
   only `workstation`, `silverblue`, `kde` and `kinoite` get
