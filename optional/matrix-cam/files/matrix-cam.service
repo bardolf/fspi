@@ -18,3 +18,7 @@ EnvironmentFile=-%h/.config/matrix-cam/env
 ExecStart=/usr/bin/python3 %h/scripts/matrix-cam.py $MATRIX_CAM_ARGS
 TimeoutStartSec=20
 Restart=no
+# SIGTERM to the filter alone: it stops its ffmpegs itself (quietly, the camera first);
+# anything left over gets SIGKILL after it exits. With the default control-group the
+# camera ffmpeg died at the same moment and the filter logged a lost camera.
+KillMode=mixed

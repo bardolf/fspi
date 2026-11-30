@@ -39,6 +39,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 import urllib.request
 from pathlib import Path
 
@@ -1836,6 +1837,7 @@ class Winter:
 
   def stop(self):
     self.on, self.hat_k = False, 0.0
+    self.was_on = False  # step() skips while inactive: the next on must still be a fresh snowfall
     for f in (self.back, self.front):
       f["y"][:] = self.h + 20
 
@@ -2047,6 +2049,8 @@ class Clones:
   def _rain(self, x0, x1):
     ren, st = self.ren, self.st
     c0, c1 = max(0, (x0 - ren.ox) // ren.cw), min(st.cols - 1, (x1 - ren.ox) // ren.cw)
+    if c0 > c1:  # the clone is off the rain grid (the person far to one side)
+      return
     for _ in range(3):
       d = Drop(st, fast=True)
       d.col = int(self.rng.integers(c0, c1 + 1))
@@ -2156,8 +2160,10 @@ class Ticker:
   the network, and offline it shows what it had last. Stays on until picked again."""
 
   REFRESH = 15 * 60
+  RETRY = 60  # s after a failed fetch, doubling up to REFRESH
   SPEED = 0.09  # of the frame width per second
   CACHE = Path.home() / ".cache/matrix-cam/ticker.json"
+  PLACEHOLDER = ["Načítám zprávy a počasí…"]
 
   def __init__(self, w, h, fps):
     self.w, self.h, self.dt = w, h, 1.0 / fps
@@ -2171,6 +2177,7 @@ class Ticker:
     except (OSError, ValueError, KeyError):
       pass
     self.fetching = False
+    self.retry_at, self.retry = 0.0, self.RETRY
     self.strip, self.strip_items, self.x = None, None, 0.0
 
   @property
@@ -2178,20 +2185,28 @@ class Ticker:
     return self.on
 
   def _fetch(self):
+    ok = False
     try:
       items = ticker_items()
       if items:
-        self.items, self.fetched = items, time.time()
+        self.items, self.fetched, ok = items, time.time(), True
         self.CACHE.parent.mkdir(parents=True, exist_ok=True)
         self.CACHE.write_text(json.dumps({"time": self.fetched, "items": items}, ensure_ascii=False),
                               encoding="utf-8")
     except Exception as e:
       print(f"matrix-cam: ticker: {e}", file=sys.stderr)
     finally:
+      # offline: not again on the very next frame (a fetch and its errors 100x a second),
+      # but in a minute, then two, four, ... up to REFRESH
+      if ok:
+        self.retry = self.RETRY
+      else:
+        self.retry_at, self.retry = time.time() + self.retry, min(2 * self.retry, self.REFRESH)
       self.fetching = False
 
   def step(self):
-    if self.on and not self.fetching and time.time() - self.fetched > self.REFRESH:
+    if (self.on and not self.fetching and time.time() - self.fetched > self.REFRESH
+        and time.time() >= self.retry_at):
       self.fetching = True
       threading.Thread(target=self._fetch, name="ticker", daemon=True).start()
     if self.on:
@@ -2216,7 +2231,7 @@ class Ticker:
 
   def render(self, img):
     w, h = self.w, self.h
-    items = self.items or ["Načítám zprávy a počasí…"]
+    items = self.items or self.PLACEHOLDER  # the same list every frame: the strip is built once
     if items is not self.strip_items:
       self.strip, self.strip_items = self._make_strip(items), items
     bh = round(0.07 * h)
@@ -2645,6 +2660,8 @@ class LiveBackground:
     self.w, self.h = w, h
     self.source, self.frame = None, None
     self.stop_flag, self.proc = threading.Event(), None
+    # set() against the thread of the previous source, which may still be finishing a fetch
+    self.lock = threading.Lock()
     self.font = load_font(round(0.03 * h), "Red Hat Display:bold", "Noto Sans:bold", "DejaVu Sans:bold")
 
   @property
@@ -2655,16 +2672,29 @@ class LiveBackground:
     """Switches to source (a LIVE_BACKGROUNDS id), or off with None."""
     if source == self.source:
       return
-    self.stop_flag.set()
-    if self.proc:
-      try:
-        self.proc.kill()
-      except OSError:
-        pass
-    self.source, self.frame, self.proc = source, None, None
-    if source:
-      self.stop_flag = threading.Event()
-      threading.Thread(target=self._run, args=(source, self.stop_flag), name="live", daemon=True).start()
+    with self.lock:
+      self.stop_flag.set()
+      if self.proc:
+        try:
+          self.proc.kill()
+        except OSError:
+          pass
+      self.source, self.frame, self.proc = source, None, None
+      if source:
+        self.stop_flag = threading.Event()
+        threading.Thread(target=self._run, args=(source, self.stop_flag), name="live", daemon=True).start()
+
+  def _keep(self, stop, frame=None, proc=None):
+    """Stores what a source's thread got, unless that source has been switched off since
+    (its picture would stay behind the person with the menu saying off); False then."""
+    with self.lock:
+      if stop.is_set():
+        return False
+      if frame is not None:
+        self.frame = frame
+      if proc is not None:
+        self.proc = proc
+      return True
 
   def _cover(self, img):
     """img scaled to cover the picture, the overflow cropped evenly."""
@@ -2702,8 +2732,9 @@ class LiveBackground:
     while not stop.is_set():
       try:
         if not url.startswith("https://www.youtube.com/"):  # an image: again every minute
-          self.frame = self._cover(Image.open(io.BytesIO(urllib.request.urlopen(
-            urllib.request.Request(url, headers={"User-Agent": "matrix-cam/1.0"}), timeout=15).read())).convert("RGB"))
+          if not self._keep(stop, frame=self._cover(Image.open(io.BytesIO(urllib.request.urlopen(
+              urllib.request.Request(url, headers={"User-Agent": "matrix-cam/1.0"}), timeout=15).read())).convert("RGB"))):
+            return
           stop.wait(60)
           continue
         stream = self._stream(url, search)
@@ -2713,13 +2744,11 @@ class LiveBackground:
         proc = subprocess.Popen(["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-re", "-i", stream,
                                  "-an", "-vf", vf, "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
                                 stdout=subprocess.PIPE)
-        self.proc = proc
         size = w * h * 3
-        while not stop.is_set():
-          buf = proc.stdout.read(size)
-          if len(buf) < size:
-            break
-          self.frame = Image.frombytes("RGB", (w, h), buf)
+        if self._keep(stop, proc=proc):
+          while len(buf := proc.stdout.read(size)) == size:
+            if not self._keep(stop, frame=Image.frombytes("RGB", (w, h), buf)):
+              break
         proc.kill()
         proc.wait()
       except Exception as e:
@@ -2846,11 +2875,15 @@ def find_camera():
   # by-path links exist only for real (USB) cameras, never for v4l2loopback devices. Not by-id:
   # a built-in camera is often an RGB and an IR interface with the same serial, their by-id
   # links collide and the IR one (GREY only) can win. Take the first that does MJPEG.
-  cams = list(dict.fromkeys(p.resolve() for p in sorted(Path("/dev/v4l/by-path").glob("*-video-index0"))))
-  for cam in cams:
-    if does_mjpeg(cam):
-      return str(cam)
-  return str(cams[0]) if cams else "/dev/video0"
+  # The link, not the /dev/videoN behind it: the filter runs for days and opens the camera
+  # for every call, and the number can change on a replug or a resume, the USB path not.
+  cams = {}
+  for link in sorted(Path("/dev/v4l/by-path").glob("*-video-index0")):
+    cams.setdefault(link.resolve(), link)  # usb- and usbv2- links to the same node: one
+  for link in cams.values():
+    if does_mjpeg(link):
+      return str(link)
+  return str(next(iter(cams.values()))) if cams else "/dev/video0"
 
 
 def sd_notify(msg):
@@ -3035,6 +3068,27 @@ def main():
   # without the person mask there is no background to swap or blur
   hidden = (() if seg else ("blur", *LIVE_BACKGROUNDS)) + (() if facedet else ("ship",))
 
+  def stop_effects():
+    """Everything running gone at once (the modes stay switched as they are)."""
+    clear_rain(st)
+    code.stop()
+    fw.stop()
+    wfw.stop()
+    stamp.stop()
+    shake.stop()
+    dejavu.stop()
+    away.stop()  # at once, no fade or collapse: it is the panic key
+    ship.stop()
+    confetti.stop()
+    halo.stop()
+    mind.stop()
+    winter.stop()  # the snow and the hat gone at once
+    nametag.stop()
+    clones.stop()
+    shades.stop()
+    onfire.stop()
+    caption.stop()
+
   def run(cmd):
     """Applies one menu command; True when a mode changed (the menu file needs a rewrite)."""
     if KIND.get(cmd) in ("mode", "filter") and cmd not in hidden:
@@ -3075,24 +3129,7 @@ def main():
     elif cmd == "caption":
       caption.trigger()
     elif cmd == "clear":
-      clear_rain(st)
-      code.stop()
-      fw.stop()
-      wfw.stop()
-      stamp.stop()
-      shake.stop()
-      dejavu.stop()
-      away.stop()  # at once, no fade or collapse: it is the panic key
-      ship.stop()
-      confetti.stop()
-      halo.stop()
-      mind.stop()
-      winter.stop()  # the snow and the hat gone at once
-      nametag.stop()
-      clones.stop()
-      shades.stop()
-      onfire.stop()
-      caption.stop()
+      stop_effects()
       on = [i for i in modes if KIND[i] == "mode" and modes[i]]  # filters stay as they are
       modes.update(dict.fromkeys(on, False))
       return bool(on)
@@ -3140,7 +3177,19 @@ def main():
   def wanted():
     return viewers is None or viewers.watching() or nread[0] == 0
 
+  crashed = threading.Event()
+
   def reader():
+    # A failure here (no process to start, onnxruntime) must end the filter, not leave it
+    # sending black forever as "active", maybe with the camera ffmpeg still holding the camera
+    try:
+      read_camera()
+    except Exception:
+      traceback.print_exc()
+      crashed.set()
+      frames.put(None)
+
+  def read_camera():
     failing = False
     while True:
       while not (wanted() or quitting.is_set()):
@@ -3167,7 +3216,9 @@ def main():
       src.stdout.close()
       src.wait()
       cam[0] = None
-      if quitting.is_set():
+      # the camera ffmpeg also gets the SIGINT of a Ctrl+C (or a SIGTERM to the whole unit),
+      # maybe before the main thread gets to quitting: that is no lost camera
+      if quitting.is_set() or (not ok and quitting.wait(0.3)):
         return
       if ok:  # nobody watching any more
         continue
@@ -3213,14 +3264,17 @@ def main():
   reading.start()
 
   def apply_commands():
-    changed = False
+    """Runs the queued menu commands; True when there were any."""
+    ran = changed = False
     while not commands.empty():
       changed |= run(commands.get())
+      ran = True
     if changed:
       try:
         write_menu(menu, modes, hidden)
       except OSError as e:
         print(f"matrix-cam: cannot update {menu} ({e})", file=sys.stderr)
+    return ran
 
   n = 0
   idle = False  # nobody watching: the camera off, the device black
@@ -3232,11 +3286,16 @@ def main():
       try:
         item = frames.get(timeout=1 / args.fps if watched else 0.5)
       except queue.Empty:  # no camera frame: off, (re)starting or lost
-        apply_commands()  # the menu works meanwhile too
+        ran = apply_commands()  # the menu works meanwhile too
         if not watched and not idle:
           live.set(None)  # no webcam stream for nobody; the next frame brings it back
-          dejavu.stop()  # nothing from this call replayed in the next one
-          idle = True
+          idle = ran = True
+        if idle and ran:
+          # Nothing carries over into the next call, maybe hours later: neither what was
+          # still running when the last app left (frozen since), nor a stamp or fireworks
+          # picked from the menu meanwhile, which nobody saw. Déjà vu included: nothing
+          # from this call replayed in the next one. Modes (rain, blur, ...) stay on.
+          stop_effects()
         # Without camera frames the device gets black ones: twice a second while nobody
         # watches, at the full rate while an app waits for the camera. A reader's first
         # frame is then never an old picture, and the timestamps run on without a gap —
@@ -3417,6 +3476,8 @@ def main():
           f.unlink(missing_ok=True)
     except OSError:
       pass
+  if crashed.is_set():
+    sys.exit("matrix-cam: reading the camera failed (traceback above)")
   if n == 0:
     sys.exit(f"matrix-cam: no frames from {args.input} (camera busy or missing?)")
 
