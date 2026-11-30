@@ -40,6 +40,7 @@ TINT = (0.22, 1.0, 0.40)
 BG_CODE = 0.2  # code vision: background brightness relative to the person
 
 DEFAULT_MODEL = Path.home() / ".local/share/matrix-cam/selfie_segmentation_landscape.onnx"
+DEFAULT_FACE_MODEL = Path.home() / ".local/share/matrix-cam/ultraface-RFB-320.onnx"
 
 KATAKANA = [chr(c) for c in range(0xFF66, 0xFF9E)]  # half-width katakana, mirrored like in the film
 EXTRA = list('0123456789Z:."=*+-<>|')
@@ -73,6 +74,12 @@ MENU = (
   ("brb",       "9", "mode",   "☕",  "BRB: Hned jsem zpátky", "brb pryč hned jsem zpátky přestávka pauza káva away"),
   ("fw_crisp", "10", "once",   "🎇",  "Fireworks: CRISP", "ohňostroj nápis crisp"),
   ("fw_cetin", "11", "once",   "🎇",  "Fireworks: CETIN", "ohňostroj nápis cetin"),
+  ("ship",     "12", "mode",   "🖥️", "Ship computer (Holly)", "palubní počítač holly hlava obrazovka monitor crt retro loď"),
+  ("confetti", "13", "once",   "🎊",  "Confetti",        "konfety oslava hurá party gratulace"),
+  ("tada",     "14", "once",   "🔦",  "Ta-da spotlight", "tadá reflektor oznámení zhasnout spotlight"),
+  ("halo",     "15", "once",   "😇",  "Hallelujah",      "aleluja svatozář paprsky konečně funguje"),
+  ("mind",     "16", "once",   "🤯",  "Mind blown",      "mind blown atomovka atomový hřib bomba výbuch hlava wow"),
+  ("privacy",  "17", "filter", "🔒",  "Privacy blur",    "soukromí rozmazat skrýt schovat privacy"),
 )
 KIND = {i: kind for i, _key, kind, *_ in MENU}
 
@@ -389,6 +396,35 @@ class Segmenter:
     a = np.clip((self.prev - 0.25) * 2.0, 0.0, 1.0)
     m = Image.fromarray((a * 255).astype(np.uint8))
     return m.filter(ImageFilter.GaussianBlur(1)).resize(self.size, Image.BILINEAR)
+
+
+class FaceDetector:
+  """The most certain face in a frame, from UltraFace RFB-320 (ONNX model zoo, MIT,
+  ~1 MB, ~4 ms on CPU). The model already returns decoded boxes, no anchors to undo."""
+
+  def __init__(self, path, w, h):
+    import onnxruntime as ort
+
+    so = ort.SessionOptions()
+    so.intra_op_num_threads = 2
+    so.inter_op_num_threads = 1
+    so.log_severity_level = 3  # the zoo export warns about every initializer
+    self.sess = ort.InferenceSession(str(path), so, providers=["CPUExecutionProvider"])
+    self.name = self.sess.get_inputs()[0].name
+    self.scale = np.array((w, h, w, h), np.float32)
+
+  def detect(self, img):
+    """(x1, y1, x2, y2) in frame pixels, or None."""
+    x = (np.asarray(img.resize((320, 240), Image.BILINEAR), np.float32) - 127.0) / 128.0
+    scores, boxes = self.sess.run(None, {self.name: np.ascontiguousarray(x.transpose(2, 0, 1)[None])})
+    p, b = scores[0, :, 1], boxes[0]
+    best = b[int(p.argmax())]
+    if p.max() < 0.7:
+      return None
+    # the confident boxes around the best one, averaged: steadier than the best alone
+    cx, cy = (b[:, 0] + b[:, 2]) / 2, (b[:, 1] + b[:, 3]) / 2
+    near = (p > 0.7) & (cx > best[0]) & (cx < best[2]) & (cy > best[1]) & (cy < best[3])
+    return (b[near] * p[near, None]).sum(0) / p[near].sum() * self.scale
 
 
 def blur_image(img, radius):
@@ -1182,6 +1218,583 @@ class Away:
     return card
 
 
+# ---------------------------------------------------------------- ship computer
+class ShipComputer:
+  """"Ship computer" mode: instead of the whole picture only your head, cut out and
+  enlarged, floats on the dark glass of an old cool blue-white CRT: scanlines, a phosphor
+  glow, a faint flicker, a slow rolling band, dark rounded corners. The face detector
+  finds the head (its box smoothed over time, so the picture follows you calmly), the
+  person mask cuts it from the room and an oval ending under the chin drops the
+  shoulders. Switching on and off works like an old TV: the picture opens out of a bright
+  line, and collapses into one and then into a dot."""
+
+  HEAD = 0.80                 # head, hair to chin, of the screen height
+  TINT = (0.82, 0.95, 1.12)   # cool blue-white phosphor
+  DESAT = 0.6                 # how much colour goes
+  GLASS = (6, 10, 16)         # the dark screen around the head
+  SCAN = 0.70                 # brightness at the middle of a dark scanline
+  ON, OFF = 0.35, 0.35        # s: opening, collapsing
+  FOLLOW = 0.25               # how fast the framing follows the face (per detection)
+
+  def __init__(self, w, h, fps, rng):
+    self.w, self.h, self.dt, self.rng = w, h, 1.0 / fps, rng
+    self.on = False
+    self.state, self.t = "off", 0.0  # off | opening | on | closing
+    self.box = None  # smoothed face box
+    # the glass: scanlines (soft, period 4 px, so they do not shimmer when scaled down),
+    # a vignette and rounded corners; multiplied over the head, and the empty screen
+    y, x = np.mgrid[0:h, 0:w].astype(np.float32)
+    nx, ny = (x - w / 2) / (w / 2), (y - h / 2) / (h / 2)
+    scan = 1.0 - (1.0 - self.SCAN) * (0.5 - 0.5 * np.cos(2 * np.pi * y / 4))
+    vign = np.clip(1.0 - 0.32 * (nx ** 2 + ny ** 2), 0.0, 1.0)
+    corners = np.clip((1.0 - (np.abs(nx) ** 10 + np.abs(ny) ** 10)) * 14, 0.0, 1.0)
+    screen = Image.fromarray((scan * vign * corners * 255).astype(np.uint8))
+    self.screen = Image.merge("RGB", (screen, screen, screen))
+    self.glass = ImageChops.multiply(Image.new("RGB", (w, h), self.GLASS), self.screen)
+    self.glow_lut = [int(v * 0.3) for v in range(256)] * 3
+    self.band_lut = [min(255, int(v * 1.12) + 3) for v in range(256)] * 3
+
+  @property
+  def active(self):
+    return self.state != "off"
+
+  def stop(self):
+    self.on, self.state = False, "off"
+
+  def step(self, face):
+    if face is not None:
+      self.box = np.array(face, np.float32) if self.box is None else self.box + self.FOLLOW * (face - self.box)
+    self.t += self.dt
+    if self.on and self.state in ("off", "closing"):
+      self.state, self.t = "opening", 0.0
+    elif not self.on and self.state in ("on", "opening"):
+      self.state, self.t = "closing", 0.0
+    elif self.state == "opening" and self.t >= self.ON:
+      self.state = "on"
+    elif self.state == "closing" and self.t >= self.OFF:
+      self.state = "off"
+
+  def _matrix(self, gain):
+    m = []  # out = TINT * gain * ((1 - DESAT) * rgb + DESAT * luma(rgb))
+    for i, k in enumerate(self.TINT):
+      row = [k * gain * self.DESAT * l for l in (0.299, 0.587, 0.114)]
+      row[i] += k * gain * (1.0 - self.DESAT)
+      m += row + [0.0]
+    return tuple(m)
+
+  @staticmethod
+  def _grab(img, src, size):
+    """img's region src (float box, may reach past the edges) scaled to size."""
+    if src[0] >= 0 and src[1] >= 0 and src[2] <= img.width and src[3] <= img.height:
+      return img.resize(size, Image.BILINEAR, box=src)  # sub-pixel exact
+    return img.crop(tuple(round(v) for v in src)).resize(size, Image.BILINEAR)  # black past the edge
+
+  def _screen(self, raw, person):
+    """The full screen: the head on the glass."""
+    w, h = self.w, self.h
+    out = self.glass.copy()
+    if self.box is None:
+      return out  # no face seen yet: an empty screen
+    fx1, fy1, fx2, fy2 = (float(v) for v in self.box)
+    fw, fh = fx2 - fx1, fy2 - fy1
+    top, bottom = fy1 - 0.68 * fh, fy2 + 0.12 * fh  # hair .. just under the chin
+    s = self.HEAD * h / (bottom - top)
+    cx, cy = (fx1 + fx2) / 2, (top + bottom) / 2
+    # the head lands in the middle of the screen; only the box around its oval is worked on
+    rx, ry = 0.66 * fw * s, 0.52 * (bottom - top) * s
+    X0, Y0 = max(0, int(w / 2 - rx * 1.1)), max(0, int(h / 2 - ry * 1.05))
+    X1, Y1 = min(w, int(w / 2 + rx * 1.1)), min(h, int(h / 2 + ry * 1.05))
+    if X1 - X0 < 8 or Y1 - Y0 < 8:
+      return out
+    src = (cx + (X0 - w / 2) / s, cy + (Y0 - h / 2) / s, cx + (X1 - w / 2) / s, cy + (Y1 - h / 2) / s)
+    size = (X1 - X0, Y1 - Y0)
+    head = self._grab(raw, src, size)
+    oval = Image.new("L", (size[0] // 4 + 1, size[1] // 4 + 1), 0)
+    ox, oy = (w / 2 - X0) / 4, (h / 2 - Y0) / 4
+    ImageDraw.Draw(oval).ellipse((ox - rx / 4, oy - ry / 4, ox + rx / 4, oy + ry / 4), fill=255)
+    alpha = oval.filter(ImageFilter.GaussianBlur(3)).resize(size, Image.BILINEAR)
+    if person is not None:
+      alpha = ImageChops.multiply(alpha, self._grab(person, src, size))
+    head = head.convert("RGB", self._matrix(0.95 * self.rng.uniform(0.95, 1.0)))  # with a flicker
+    box = (X0, Y0, X1, Y1)
+    region = out.crop(box)
+    region.paste(head, (0, 0), alpha)
+    glow = region.reduce(4).filter(ImageFilter.GaussianBlur(4)).resize(size, Image.BILINEAR).point(self.glow_lut)
+    region = ImageChops.multiply(ImageChops.add(region, glow), self.screen.crop(box))
+    out.paste(region, box[:2])
+    # a slightly brighter band rolling slowly down the screen
+    by = int((self.t / 5.0 % 1.0) * (h + 80)) - 80
+    band = (0, max(0, by), w, min(h, by + 60))
+    if band[3] > band[1]:
+      out.paste(out.crop(band).point(self.band_lut), band[:2])
+    return out
+
+  def render(self, img, raw, person):
+    """img: the picture as it would be without this mode (shown while it is off)."""
+    if self.state == "off":
+      return img
+    screen = self._screen(raw, person)
+    if self.state == "on":
+      return screen
+    w, h = self.w, self.h
+    k = min(1.0, self.t / (self.ON if self.state == "opening" else self.OFF))
+    if self.state == "opening":  # a bright line opening up into the picture
+      sx, sy = 1.0, max(0.004, k ** 0.7)
+    elif k < 0.7:  # closing: down to a line ..
+      sx, sy = 1.0, max(0.004, 1.0 - k / 0.7)
+    else:  # .. and the line down to a dot
+      sx, sy = max(0.004, 1.0 - (k - 0.7) / 0.3), 0.004
+    out = Image.new("RGB", (w, h))
+    part = screen.resize((max(2, int(w * sx)), max(2, int(h * sy))), Image.BILINEAR)
+    boost = 1.0 + 2.0 * (1.0 - sy)  # squeezed light is brighter
+    part = part.point([min(255, int(v * boost) + int(60 * (1.0 - sy))) for v in range(256)] * 3)
+    out.paste(part, ((w - part.width) // 2, (h - part.height) // 2))
+    return out
+
+
+# ---------------------------------------------------------------- the head, for effects around it
+class FaceTrack:
+  """Where the head is: the face box smoothed over time, or, while no face has been seen,
+  a guess from the top of the person mask (or the middle of the frame)."""
+
+  FOLLOW = 0.35
+
+  def __init__(self, w, h):
+    self.w, self.h = w, h
+    self.box = None
+
+  def update(self, face):
+    if face is not None:
+      self.box = np.array(face, np.float32) if self.box is None else self.box + self.FOLLOW * (face - self.box)
+
+  def head(self, person):
+    """(centre x, top of the hair, face width, face height) in frame pixels."""
+    if self.box is not None:
+      x1, y1, x2, y2 = (float(v) for v in self.box)
+      return (x1 + x2) / 2, y1 - 0.55 * (y2 - y1), x2 - x1, y2 - y1
+    w, h = self.w, self.h
+    if person is not None:
+      m = np.asarray(person.reduce(8)) > 128
+      rows = np.flatnonzero(m.any(axis=1))
+      if len(rows):
+        xs = np.flatnonzero(m[min(rows[0] + 4, m.shape[0] - 1)])
+        return (xs.mean() * 8 if len(xs) else w / 2), rows[0] * 8.0, 0.13 * w, 0.3 * h
+    return w / 2, 0.15 * h, 0.13 * w, 0.3 * h
+
+
+# ---------------------------------------------------------------- confetti
+class Confetti:
+  """Two confetti cannons in the bottom corners: a few hundred paper pieces shoot up and
+  across, then flutter down in front of the person, tumbling (darker and lighter as they
+  flip over) and swaying. ~6 s; picking it again fires again."""
+
+  COLORS = np.array([(255, 45, 70), (255, 200, 0), (30, 190, 255), (60, 225, 90),
+                     (255, 90, 205), (255, 135, 0), (150, 85, 255), (245, 245, 245)], np.float32)
+
+  def __init__(self, w, h, fps, rng):
+    self.w, self.h, self.dt, self.rng = w, h, 1.0 / fps, rng
+    self.stop()
+
+  def stop(self):
+    self.volleys = []  # [seconds until it fires, pieces per cannon]
+    z = np.zeros
+    self.pos, self.vel = z((0, 2), np.float32), z((0, 2), np.float32)
+    self.size, self.theta, self.spin = z(0, np.float32), z(0, np.float32), z(0, np.float32)
+    self.phi, self.flip, self.sway = z(0, np.float32), z(0, np.float32), z(0, np.float32)
+    self.ci = z(0, np.intp)
+    self.t = 0.0
+
+  @property
+  def active(self):
+    return bool(self.volleys) or len(self.pos) > 0
+
+  def trigger(self):
+    self.volleys += [[0.0, 130], [0.45, 70]]
+
+  def _fire(self, n):
+    rng, w, h = self.rng, self.w, self.h
+    for side in (-1, 1):  # the left cannon aims up and to the right, the right one mirrored
+      a = rng.normal(np.radians(-90 - side * 34), np.radians(16), n)
+      speed = rng.uniform(1.3, 2.7, n) * h
+      pos = np.stack([w * (0.5 + side * 0.47) + rng.normal(0, 0.01 * w, n), np.full(n, 1.02 * h)], 1)
+      new = {
+        "pos": pos, "vel": np.stack([np.cos(a), np.sin(a)], 1) * speed[:, None],
+        "size": rng.uniform(0.024, 0.04, n) * h, "theta": rng.uniform(0, np.pi, n),
+        "spin": rng.normal(0, 4, n), "phi": rng.uniform(0, 2 * np.pi, n),
+        "flip": rng.uniform(6, 14, n) * rng.choice((-1, 1), n), "sway": rng.uniform(0, 2 * np.pi, n),
+      }
+      for k, v in new.items():
+        setattr(self, k, np.concatenate([getattr(self, k), np.asarray(v, np.float32)]))
+      self.ci = np.concatenate([self.ci, rng.integers(len(self.COLORS), size=n)])
+
+  def step(self):
+    if not self.active:
+      return
+    dt, h = self.dt, self.h
+    self.t += dt
+    for v in self.volleys:
+      v[0] -= dt
+      if v[0] <= 0:
+        self._fire(v[1])
+    self.volleys = [v for v in self.volleys if v[0] > 0]
+    if len(self.pos):
+      self.vel[:, 1] += 0.8 * h * dt               # gravity, against
+      self.vel *= np.exp(-2.6 * dt)                # a lot of air drag: paper flutters
+      self.vel[:, 0] += np.sin(self.t * 2.6 + self.sway) * 0.35 * h * dt  # swaying
+      self.pos += self.vel * dt
+      self.theta += self.spin * dt
+      self.phi += self.flip * dt
+      keep = self.pos[:, 1] < 1.06 * h
+      if not keep.all():
+        for k in ("pos", "vel", "size", "theta", "spin", "phi", "flip", "sway", "ci"):
+          setattr(self, k, getattr(self, k)[keep])
+
+  def render(self, img):
+    """Draws the pieces onto img in place: small polygons, flat colours, cheap."""
+    if not len(self.pos):
+      return img
+    a = (self.size * 0.5)[:, None]
+    b = a * 0.55 * np.cos(self.phi)[:, None]  # seen edge-on as it flips over
+    c, s = np.cos(self.theta)[:, None], np.sin(self.theta)[:, None]
+    u, v = np.concatenate([c * a, s * a], 1), np.concatenate([-s * b, c * b], 1)
+    corners = np.stack([self.pos + u + v, self.pos + u - v, self.pos - u - v, self.pos - u + v], 1)
+    cols = (self.COLORS[self.ci] * (0.55 + 0.45 * np.abs(np.cos(self.phi)))[:, None]).astype(int)
+    d = ImageDraw.Draw(img)
+    for poly, col in zip(corners.reshape(-1, 8).tolist(), cols.tolist()):
+      d.polygon(poly, fill=tuple(col))
+    return img
+
+
+# ---------------------------------------------------------------- ta-da
+class Spotlight:
+  """"Ta-da": the room goes dark at once, as if the lights went out, and a spotlight falls on
+  you from above: a soft pool on your head and shoulders, a faint beam through the haze, a
+  few sparkles twinkling around your head. For announcements. ~5 s."""
+
+  DARK = 0.2  # what is left of the light outside the pool
+  ON, HOLD, OFF = 0.12, 4.2, 0.8
+
+  def __init__(self, w, h, fps, rng):
+    self.w, self.h, self.dt, self.rng = w, h, 1.0 / fps, rng
+    self.t = None
+
+  @property
+  def active(self):
+    return self.t is not None
+
+  def stop(self):
+    self.t = None
+
+  def trigger(self):
+    self.t = 0.0
+    n = 9
+    self.spark = np.stack([self.rng.uniform(0, 2 * np.pi, n), self.rng.uniform(1.0, 1.6, n),
+                           self.rng.uniform(0, 2 * np.pi, n), self.rng.uniform(0.6, 1.0, n)], 1)
+
+  def step(self):
+    if self.t is not None:
+      self.t += self.dt
+      if self.t >= self.ON + self.HOLD + self.OFF:
+        self.t = None
+
+  def render(self, img, head):
+    t = self.t
+    e = t / self.ON if t < self.ON else 1.0 if t < self.ON + self.HOLD else 1.0 - (t - self.ON - self.HOLD) / self.OFF
+    e = max(0.0, min(1.0, e))
+    w, h, q = self.w, self.h, 4
+    cx, top, fw, fh = head
+    pcy, prx, pry = top + 1.3 * fh, 1.8 * fw, 2.0 * fh  # the pool: head and shoulders
+    m = Image.new("L", (w // q, h // q), 0)
+    d = ImageDraw.Draw(m)
+    d.polygon([((cx - 0.3 * fw) / q, -5), ((cx + 0.3 * fw) / q, -5),
+               ((cx + 0.9 * prx) / q, pcy / q), ((cx - 0.9 * prx) / q, pcy / q)], fill=80)  # the beam
+    d.ellipse(((cx - prx) / q, (pcy - pry) / q, (cx + prx) / q, (pcy + pry) / q), fill=255)
+    m = m.filter(ImageFilter.GaussianBlur(0.05 * h / q)).resize((w, h), Image.BILINEAR)
+    f = 1.0 - e * (1.0 - self.DARK)
+    out = Image.composite(img, img.point([int(v * f) for v in range(256)] * 3), m)
+    if e > 0.9 and t > 0.4:  # sparkles: four-pointed stars twinkling around the head
+      d = ImageDraw.Draw(out)
+      for ang, dist, ph, size in self.spark.tolist():
+        x, y = cx + np.cos(ang) * dist * fw * 0.8, top + 0.5 * fh + np.sin(ang) * dist * fh * 0.7
+        L = size * 0.05 * h * max(0.0, np.sin(t * 5 + ph))
+        if L > 2:
+          d.line((x - L, y, x + L, y), fill=(255, 250, 225), width=3)
+          d.line((x, y - L, x, y + L), fill=(255, 250, 225), width=3)
+          d.line((x - L / 3, y - L / 3, x + L / 3, y + L / 3), fill=(255, 250, 225), width=2)
+          d.line((x - L / 3, y + L / 3, x + L / 3, y - L / 3), fill=(255, 250, 225), width=2)
+    return out
+
+
+# ---------------------------------------------------------------- hallelujah
+class Hallelujah:
+  """"Hallelujah" (it finally works): warm golden rays fan out from behind your head, slowly
+  turning, and a glowing golden halo hovers over it, bobbing gently. ~5.5 s."""
+
+  IN, HOLD, OUT = 0.7, 3.8, 1.0
+  RAYS = 14
+  GOLD = (255, 214, 120)
+
+  def __init__(self, w, h, fps, rng):
+    self.w, self.h, self.dt, self.rng = w, h, 1.0 / fps, rng
+    q = 4
+    self.yy, self.xx = np.mgrid[0:h // q, 0:w // q].astype(np.float32)
+    self.luts = [[int(v * c / 255) for v in range(256)] for c in self.GOLD]
+    self.t = None
+
+  @property
+  def active(self):
+    return self.t is not None
+
+  def stop(self):
+    self.t = None
+
+  def trigger(self, head):
+    self.t = 0.0
+    fw = head[2]
+    # the halo: a thin golden ring seen from a little above, with a soft glow
+    W, H = int(1.3 * fw) + 40, int(0.4 * fw) + 40
+    ring = Image.new("L", (W, H), 0)
+    ImageDraw.Draw(ring).ellipse((20, 20, W - 20, H - 20), outline=255, width=max(4, int(0.075 * fw)))
+    glow = ring.filter(ImageFilter.GaussianBlur(8))
+    self.halo_mask = ImageChops.lighter(ring, glow.point([min(255, int(v * 2.6)) for v in range(256)]))
+    self.halo_rgb = Image.composite(Image.new("RGB", (W, H), (255, 246, 205)),
+                                    Image.new("RGB", (W, H), self.GOLD), ring)
+
+  def step(self):
+    if self.t is not None:
+      self.t += self.dt
+      if self.t >= self.IN + self.HOLD + self.OUT:
+        self.t = None
+
+  def _env(self):
+    t = self.t
+    e = t / self.IN if t < self.IN else 1.0 if t < self.IN + self.HOLD else 1.0 - (t - self.IN - self.HOLD) / self.OUT
+    return max(0.0, min(1.0, e))
+
+  def rays(self, bg, head):
+    """The rays on the background (behind the person); a new image."""
+    e, q = self._env(), 4
+    cx, top, fw, fh = head
+    dx, dy = self.xx - cx / q, self.yy - (top + 0.55 * fh) / q
+    ang, r = np.arctan2(dy, dx), np.hypot(dx, dy)
+    v = (0.5 + 0.5 * np.cos(self.RAYS * ang + self.t * 0.45)) ** 5 * np.exp(-r / (0.5 * self.h / q))
+    core = np.exp(-(r / (0.14 * self.h / q)) ** 2)  # a bright glow right behind the head
+    light = Image.fromarray((np.clip(e * (1.0 * v + 0.7 * core + 0.06), 0, 1) * 255).astype(np.uint8))
+    light = light.resize((self.w, self.h), Image.BILINEAR)
+    bg = bg.point([int(v * (1.0 - 0.3 * e)) for v in range(256)] * 3)  # a light wall would swallow them
+    return ImageChops.screen(bg, Image.merge("RGB", [light.point(lut) for lut in self.luts]))
+
+  def halo(self, img, head):
+    """The halo over the head, in front; img in place."""
+    e = self._env()
+    cx, top, fw, fh = head
+    y = top - 0.02 * fh + 0.03 * fh * np.sin(self.t * 2.2)
+    mask = self.halo_mask.point([int(v * e) for v in range(256)])
+    img.paste(self.halo_rgb, (int(cx - mask.width / 2), int(y - mask.height / 2)), mask)
+    return img
+
+
+# ---------------------------------------------------------------- mind blown
+class Sparks(Fireworks):
+  """Bare stars, no rockets and no night: for bursts other effects throw."""
+  DIM = 0.0
+  DECAY = 0.75
+
+
+SMOKE = np.array([  # temperature -> colour of the mushroom cloud
+  (0.0, 95, 90, 88), (0.2, 110, 58, 42), (0.4, 205, 75, 25), (0.6, 255, 145, 40),
+  (0.8, 255, 212, 120), (1.0, 255, 250, 225)], np.float32)
+
+
+class MindBlown:
+  """Mind blown: a white flash and a jolt, the top of your head bursts in sparks and a
+  small atomic mushroom cloud boils up right out of it: a fireball rising on a short
+  column of smoke and rolling into a cap that cools from white-hot through orange to
+  brown-grey, while a shockwave ring races out. Sized by the face (the cap about as wide
+  as the head) and shrunk further when there is not enough room above the head; the
+  picture itself stays as it is. The bang is the point, so the aftermath is short: ~3 s."""
+
+  RISE = 1.4           # s for the cap to reach its height
+  FADE_AT, END = 2.3, 3.2
+  COOL = 1.5           # s scale of the cooling, white-hot to dark, before it fades
+  CAP, DOME, STEM = 80, 22, 34  # puffs
+
+  def __init__(self, w, h, fps, rng, shake):
+    self.w, self.h, self.dt, self.rng, self.shake = w, h, 1.0 / fps, rng, shake
+    self.sparks = Sparks(w, h, fps, rng)
+    self.discs = {}
+    self.t = None
+
+  @property
+  def active(self):
+    return self.t is not None or self.sparks.active
+
+  def stop(self):
+    self.t = None
+    self.sparks.stop()
+
+  def _disc(self, r):
+    """Soft round puff mask of radius r (half-res px), cached."""
+    r = max(2, int(r))
+    if r not in self.discs:
+      yy, xx = np.mgrid[-r:r + 1, -r:r + 1]
+      a = np.clip(1.0 - np.hypot(xx, yy) / r, 0, 1) ** 1.2  # soft: overlapping puffs merge into smoke
+      self.discs[r] = Image.fromarray((a * 255).astype(np.uint8))
+    return self.discs[r]
+
+  def trigger(self, head):
+    rng = self.rng
+    self.t = 0.0
+    cx, top, fw, fh = head
+    self.base = (cx, top + 0.1 * fh)  # where it comes out of the head
+    # full size: a column half a face high, a cap about as wide as the head; smaller if the
+    # top of the frame is in the way (cap top ~ column + 2.3 tube radii above the head)
+    stem, cap = 0.55 * fh, 0.5 * fw
+    need = stem + 2.3 * 0.42 * cap
+    f = min(1.0, max(0.5, (self.base[1] - 0.01 * self.h) / need))
+    self.stem_h, self.cap_r = stem * f, cap * f
+    # still no room (the head at the top edge): it grows out of the forehead instead, so
+    # that the whole mushroom is in the picture
+    self.base = (cx, max(self.base[1], 0.01 * self.h + need * f))
+    self.cap = np.stack([rng.uniform(0, 2 * np.pi, self.CAP), rng.uniform(0, 2 * np.pi, self.CAP),
+                         rng.uniform(0.75, 1.25, self.CAP), rng.uniform(0.85, 1.0, self.CAP)], 1)
+    self.dome = np.stack([rng.uniform(-1, 1, self.DOME), rng.uniform(0, 1, self.DOME),
+                          rng.uniform(0.8, 1.2, self.DOME), rng.uniform(0.85, 1.0, self.DOME)], 1)
+    self.stem = np.stack([rng.uniform(0, 1, self.STEM), rng.normal(0, 1, self.STEM),
+                          rng.uniform(0.8, 1.2, self.STEM), rng.uniform(0.85, 1.0, self.STEM)], 1)
+    # the top of the head bursts
+    n = 120
+    a = rng.uniform(np.pi, 2 * np.pi, n)  # upwards half
+    sp = rng.uniform(0.2, 1.0, n) * 2.0 * self.cap_r * 2.0  # with drag 2: they get ~2 cap radii far
+    self.sparks._add_stars(np.tile(self.base, (n, 1)), np.stack([np.cos(a), np.sin(a)], 1) * sp[:, None],
+                           SMOKE[rng.integers(3, 6, n), 1:] / 255.0, rng.uniform(0.5, 1.1, n), 2.0)
+    self.shake.kick(0.025 * self.h)
+
+  def step(self):
+    self.sparks.step()
+    if self.t is None:
+      return
+    t0 = self.t
+    self.t += self.dt
+    if t0 < 0.4 <= self.t:
+      self.shake.kick(0.015 * self.h)  # the rumble after the bang
+    if self.t >= self.END:
+      self.t = None
+
+  @staticmethod
+  def _colour(temp):
+    return np.stack([np.interp(temp, SMOKE[:, 0], SMOKE[:, i]) for i in (1, 2, 3)], -1)
+
+  def render(self, img):
+    """The whole picture with the explosion: a new image."""
+    w, h, t = self.w, self.h, self.t
+    if t is None:  # only sparks left
+      return self.sparks.light(img)
+    bx, by = self.base
+    # light: the white flash, then the fireball glow warming the whole picture
+    flash, warm = max(0.0, 1.0 - t / 0.25) * 0.7, max(0.0, 1.0 - t / 1.4) * 0.22
+    if flash > 0 or warm > 0:
+      lut = []
+      for c in (255 * flash + 255 * warm, 255 * flash + 140 * warm, 255 * flash + 40 * warm):
+        c = min(255.0, c)
+        lut += [int(v + c - v * c / 255) for v in range(256)]
+      img = img.point(lut)
+    # the shockwave: a flat bright ring racing out from the head
+    if 0.1 <= t < 1.0:
+      u = (t - 0.1) / 0.9
+      q, rx = 4, u * 0.9 * w
+      ring = Image.new("L", (w // q, h // q), 0)
+      ImageDraw.Draw(ring).ellipse(((bx - rx) / q, (by - 0.16 * rx) / q, (bx + rx) / q, (by + 0.16 * rx) / q),
+                                   outline=int(255 * (1 - u) ** 1.5), width=3)
+      ring = ring.filter(ImageFilter.GaussianBlur(1.5)).resize((w, h), Image.BILINEAR)
+      img = ImageChops.add(img, Image.merge("RGB", (ring, ring, ring.point([int(v * 0.8) for v in range(256)]))))
+    img = self._cloud(img, t, bx, by)
+    return self.sparks.light(img)
+
+  def _cloud(self, img, t, bx, by):
+    w, h = self.w, self.h
+    k = 1 - (1 - min(1.0, t / self.RISE)) ** 2.5
+    Rm = (0.15 + 0.85 * k) * self.cap_r * (1 + 0.15 * max(0.0, t - self.RISE) / 4)  # ring radius, still growing
+    rm = 0.42 * Rm                              # tube radius
+    cy = by - self.stem_h * k - 0.6 * rm        # the cap rises on its column
+    stem_w = 0.3 * Rm
+    cool = max(0.0, t - 0.2)
+    fade = 1.0 if t < self.FADE_AT else max(0.0, 1.0 - (t - self.FADE_AT) / (self.END - self.FADE_AT))
+    puffs = []  # (x, y, r, temperature, shade), drawn back to front
+    # the column, scrolling up
+    for v0, jit, sz, sh in self.stem.tolist():
+      v = (v0 + t * 0.35) % 1.0
+      y = by - v * max(0.0, by - cy)
+      puffs.append((bx + jit * stem_w * 0.35, y, stem_w * sz * (1 + 0.7 * (1 - v)),
+                    0.95 - cool / (0.8 * self.COOL), sh, 0.0))
+    # the cap: puffs on a rolling torus (seen a little from above) and a dome on top
+    ring = []
+    for th, ph0, sz, sh in self.cap.tolist():
+      ph = ph0 + t * 1.3  # rolling: up on the outside, down on the inside
+      rr = Rm + rm * np.cos(ph)
+      x, y = bx + rr * np.cos(th), cy - rm * np.sin(ph) + 0.18 * rr * np.sin(th)
+      temp = (1.05 - cool / self.COOL) * (0.8 + 0.25 * -np.cos(ph))  # the inside of the roll stays hotter
+      ring.append((np.sin(th), (x, y, rm * 1.0 * sz, temp, sh, 0.25)))
+    ring.sort(key=lambda p: p[0])
+    dome = [(bx + u * Rm * 0.6, cy - rm * (0.6 + 0.5 * hgt), rm * 1.15 * sz, 1.0 - cool / (0.95 * self.COOL), sh, 0.25)
+            for u, hgt, sz, sh in self.dome.tolist()]
+    # back to front: the column, the far side of the ring, the dome, the near side
+    order = puffs + [p for d, p in ring if d < 0] + dome + [p for d, p in ring if d >= 0]
+    if not order:
+      return img
+    arr = np.array(order, np.float32)
+    xs, ys, rs = arr[:, 0], arr[:, 1], np.maximum(arr[:, 2], 2.0)
+    x0, y0 = int(max(0, (xs - rs).min() - 4)), int(max(0, (ys - rs).min() - 4))
+    x1, y1 = int(min(w, (xs + rs).max() + 4)), int(min(h, (ys + rs).max() + 4))
+    if x1 - x0 < 8 or y1 - y0 < 8:
+      return img
+    # puffs painted at half resolution onto a layer, back to front, then scaled up
+    W, H = (x1 - x0) // 2 + 1, (y1 - y0) // 2 + 1
+    rgb, alpha = Image.new("RGB", (W, H)), Image.new("L", (W, H), 0)
+    cols = self._colour(np.clip(arr[:, 3] + 0.06 * np.sin(t * 9 + xs), 0.0, 1.0)) * arr[:, 4:5]
+    for (x, y, r, _tmp, _sh, hl), col in zip(order, cols.tolist()):
+      r2 = max(2, int(r / 2))
+      mask = self._disc(r2)
+      pos = (int((x - x0) / 2) - r2, int((y - y0) / 2) - r2)
+      rgb.paste(tuple(int(c) for c in col), pos, mask)
+      alpha.paste(255, pos, mask)
+      if hl:  # a lighter top-left on the cap puffs: they look round
+        hr = max(2, int(r2 * 0.6))
+        rgb.paste(tuple(min(255, int(c * 1.08 + 6)) for c in col),
+                  (pos[0] + r2 - hr - int(r2 * 0.2), pos[1] + r2 - hr - int(r2 * 0.28)), self._disc(hr))
+    size = (x1 - x0, y1 - y0)
+    rgb, alpha = rgb.filter(ImageFilter.GaussianBlur(2)), alpha.filter(ImageFilter.GaussianBlur(2))
+    if fade < 1.0:
+      alpha = alpha.point([int(v * fade) for v in range(256)])
+    img.paste(rgb.resize(size, Image.BILINEAR), (x0, y0), alpha.resize(size, Image.BILINEAR))
+    return img
+
+
+# ---------------------------------------------------------------- privacy
+class Privacy:
+  """The whole picture blurred beyond recognition, at once (someone walked in behind you);
+  it comes back with a short fade. A filter: Clear all leaves it alone."""
+
+  BLUR = 70
+  OFF = 0.3  # s
+
+  def __init__(self, fps):
+    self.dt = 1.0 / fps
+    self.on, self.level = False, 0.0
+    self.dim = [int(v * 0.85) for v in range(256)] * 3
+
+  @property
+  def active(self):
+    return self.on or self.level > 0.0
+
+  def step(self):
+    self.level = 1.0 if self.on else max(0.0, self.level - self.dt / self.OFF)
+
+  def render(self, img):
+    blurred = blur_image(img, self.BLUR).point(self.dim)
+    return blurred if self.level >= 1.0 else Image.blend(img, blurred, self.level)
+
+
 # ---------------------------------------------------------------- I/O
 def source_cmd(src, w, h, fps, mirror):
   base = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin"]
@@ -1322,6 +1935,8 @@ def parse_args():
                       "then turns it on at 12) (default: %(default)s)")
   p.add_argument("--rain-behind", action="store_true",
                  help="rain falls behind you instead of over the whole picture")
+  p.add_argument("--face-model", default=str(DEFAULT_FACE_MODEL),
+                 help="UltraFace RFB-320 face detector ONNX model, for the ship computer (default: %(default)s)")
   p.add_argument("--model", default=str(DEFAULT_MODEL),
                  help="selfie segmentation ONNX model (default: %(default)s)")
   return p.parse_args()
@@ -1362,15 +1977,31 @@ def main():
   stamp = Stamp(w, h, args.fps, np.random.default_rng(args.seed), shake)
   dejavu = DejaVu(w, h, args.fps, np.random.default_rng(args.seed))
   away = Away(w, h, args.fps)
+  facedet = None
+  try:
+    facedet = FaceDetector(args.face_model, w, h)
+  except Exception as e:  # missing model: the rest works, the ship computer is not offered
+    print(f"matrix-cam: face detection off ({e})", file=sys.stderr)
+  ship = ShipComputer(w, h, args.fps, np.random.default_rng(args.seed))
+  track = FaceTrack(w, h)
+  confetti = Confetti(w, h, args.fps, np.random.default_rng(args.seed))
+  spot = Spotlight(w, h, args.fps, np.random.default_rng(args.seed))
+  halo = Hallelujah(w, h, args.fps, np.random.default_rng(args.seed))
+  mind = MindBlown(w, h, args.fps, np.random.default_rng(args.seed), shake)
+  privacy = Privacy(args.fps)
+  person = None  # the latest person mask, for commands that need the head
   blur_radius = args.blur if args.blur > 0 else 12.0
   # the rain starts off (the menu turns it on), except in --demo, which shows everything
-  modes = {"rain": args.demo, "blur": seg is not None and args.blur > 0, "brb": False}
-  hidden = () if seg else ("blur",)
+  modes = {"rain": args.demo, "blur": seg is not None and args.blur > 0, "brb": False, "ship": False,
+           "privacy": False}
+  hidden = (() if seg else ("blur",)) + (() if facedet else ("ship",))
 
   def run(cmd):
     """Applies one menu command; True when a mode changed (the menu file needs a rewrite)."""
     if KIND.get(cmd) in ("mode", "filter") and cmd not in hidden:
       modes[cmd] = not modes[cmd]
+      if cmd == "privacy" and modes[cmd]:
+        dejavu.stop()  # it must not replay what was on screen before
       return True
     if cmd == "downpour":
       trigger_burst(st)
@@ -1383,7 +2014,16 @@ def main():
     elif cmd in STAMPS:
       stamp.trigger(cmd)
     elif cmd == "dejavu":
-      dejavu.trigger()
+      if not modes["privacy"]:
+        dejavu.trigger()
+    elif cmd == "confetti":
+      confetti.trigger()
+    elif cmd == "tada":
+      spot.trigger()
+    elif cmd == "halo":
+      halo.trigger(track.head(person))
+    elif cmd == "mind":
+      mind.trigger(track.head(person))
     elif cmd == "clear":
       clear_rain(st)
       code.stop()
@@ -1392,7 +2032,12 @@ def main():
       stamp.stop()
       shake.stop()
       dejavu.stop()
-      away.stop()  # at once, no fade: it is the panic key
+      away.stop()  # at once, no fade or collapse: it is the panic key
+      ship.stop()
+      confetti.stop()
+      spot.stop()
+      halo.stop()
+      mind.stop()
       on = [i for i in modes if KIND[i] == "mode" and modes[i]]  # filters stay as they are
       modes.update(dict.fromkeys(on, False))
       return bool(on)
@@ -1424,6 +2069,8 @@ def main():
   frames = queue.Queue(maxsize=2)
   stage1 = [0.0, 0.0]  # total, worst (seconds)
 
+  nread = [0]
+
   def reader():
     while True:
       buf = bytearray(w * h * 3)
@@ -1435,16 +2082,22 @@ def main():
         frames.put(None)
         return
       t0 = time.perf_counter()
-      img = person = bg = None
-      if seg:
+      img = person = bg = face = None
+      # every frame for the ship computer, every third for the effects around the head
+      nread[0] += 1
+      want_face = facedet is not None and (modes["ship"] or ship.active or nread[0] % 3 == 0)
+      if seg or want_face:
         img = Image.frombytes("RGB", (w, h), buf)
+      if seg:
         person = seg.mask(img)
         if modes["blur"]:  # switched by the main thread; a frame late at worst
           bg = blur_image(img, blur_radius)
+      if want_face:
+        face = facedet.detect(img)
       dt = time.perf_counter() - t0
       stage1[0] += dt
       stage1[1] = max(stage1[1], dt)
-      frames.put((buf, img, person, bg))
+      frames.put((buf, img, person, bg, face))
 
   threading.Thread(target=reader, name="reader", daemon=True).start()
 
@@ -1452,7 +2105,7 @@ def main():
   spent, worst, t_report = 0.0, 0.0, time.monotonic()
   try:
     while (item := frames.get()) is not None:
-      buf, img, person, bg = item
+      buf, img, person, bg, face = item
       n += 1
       t0 = time.perf_counter()
       changed = False
@@ -1475,15 +2128,25 @@ def main():
       stamp.step()
       away.on = modes["brb"]
       away.step()
+      ship.on = modes["ship"]
+      ship.step(face)
+      track.update(face)
+      confetti.step()
+      spot.step()
+      halo.step()
+      mind.step()
+      privacy.on = modes["privacy"]
+      privacy.step()
       fx = tint > 0.01 or st.inten.max() >= 0.004
       if code.state == "on":  # the whole picture is code: skip the rain work
         fx = False
       # something to draw behind the person (needs the mask, and a background to draw on)
-      behind = person is not None and (fw.active or wfw.active or (fx and args.rain_behind))
-      if fx or bg is not None or behind or code.active or fw.active or wfw.active or stamp.active \
-          or shake.active or away.active:
+      behind = person is not None and (fw.active or wfw.active or halo.active or (fx and args.rain_behind))
+      if fx or bg is not None or behind or any(e.active for e in (
+          code, fw, wfw, stamp, shake, away, ship, confetti, spot, halo, mind, privacy)):
         if img is None:
           img = Image.frombytes("RGB", (w, h), buf)
+        raw = img  # the camera as it is, for the ship computer
         if fx:
           img = ren.tint(img, tint)
         if bg is not None or behind:
@@ -1497,14 +2160,26 @@ def main():
             bg = fw.render(bg)
           if wfw.active:
             bg = wfw.night(bg)
+          if halo.active:
+            bg = halo.rays(bg, track.head(person))
           img = Image.composite(img, bg, person)
         else:  # no person mask: over everything, and dim the person less
           if fw.active:
             img = fw.render(img, dim=0.5)
           if wfw.active:
             img = wfw.night(img, dim=0.5)
+        if ship.active:  # the head alone on the old screen, instead of the picture
+          img = ship.render(img, raw, person)
+        if spot.active:
+          img = spot.render(img, track.head(person))
         if wfw.active:  # the word in front of the person
           img = wfw.light(img)
+        if halo.active:
+          img = halo.halo(img, track.head(person))
+        if mind.active:
+          img = mind.render(img)
+        if confetti.active:
+          img = confetti.render(img)
         if code.active:
           code.sample(img, person)
         if fx and not (seg and args.rain_behind):
@@ -1513,6 +2188,8 @@ def main():
           img = code.render(img)
         if away.active:
           img = away.render(img)
+        if privacy.active:  # last of the picture: hides everything above, ship computer included
+          img = privacy.render(img)
         if stamp.active:  # on top of everything, it is a stamp on the picture
           img = stamp.render(img)
         img = shake.apply(img)

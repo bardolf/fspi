@@ -141,28 +141,39 @@ else
   log_info "Loopback device ready: $dev ($LABEL)"
 fi
 
-# --- Background-blur model ---
-# MediaPipe selfie segmentation (landscape 144x256), ONNX build from the
-# onnx-community HF repo, Apache-2.0. Pinned revision + checksum; ~460 kB.
-MODEL_REV=2497d5bec26c626c7b3c4edc6e1fefc21b64f6c3
-MODEL_URL="https://huggingface.co/onnx-community/mediapipe_selfie_segmentation_landscape/resolve/$MODEL_REV/onnx/model.onnx"
-MODEL_SHA256=7a0adcfdb1715d3b0ff0f61486d8a181c33f4a208343a5abfccbc6540e872d24
-MODEL_DEST="$HOME/.local/share/matrix-cam/selfie_segmentation_landscape.onnx"
-
-if [[ -f "$MODEL_DEST" ]] && sha256sum --status -c <<<"$MODEL_SHA256  $MODEL_DEST"; then
-  log_debug "Segmentation model up-to-date: $MODEL_DEST"
-else
+# --- Models (pinned revision + checksum) ---
+# fetch_model <what> <url> <sha256> <dest>: download unless dest already has the checksum
+fetch_model() {
+  local what=$1 url=$2 sha=$3 dest=$4 tmp
+  if [[ -f "$dest" ]] && sha256sum --status -c <<<"$sha  $dest"; then
+    log_debug "$what model up-to-date: $dest"
+    return 0
+  fi
   ensure_command curl
-  log_info "Downloading segmentation model: $MODEL_DEST"
-  mkdir -p "$(dirname "$MODEL_DEST")"
-  tmp=$(mktemp "$MODEL_DEST.XXXXXX")
-  if ! curl -fsSL -o "$tmp" "$MODEL_URL" || ! sha256sum --status -c <<<"$MODEL_SHA256  $tmp"; then
+  log_info "Downloading $what model: $dest"
+  mkdir -p "$(dirname "$dest")"
+  tmp=$(mktemp "$dest.XXXXXX")
+  if ! curl -fsSL -o "$tmp" "$url" || ! sha256sum --status -c <<<"$sha  $tmp"; then
     rm -f "$tmp"
-    log_error "Model download failed or checksum mismatch: $MODEL_URL"
+    log_error "Model download failed or checksum mismatch: $url"
     exit 1
   fi
-  mv -f "$tmp" "$MODEL_DEST"
-fi
+  mv -f "$tmp" "$dest"
+}
+
+# Background blur: MediaPipe selfie segmentation (landscape 144x256), ONNX build from
+# the onnx-community HF repo, Apache-2.0; ~460 kB.
+fetch_model segmentation \
+  "https://huggingface.co/onnx-community/mediapipe_selfie_segmentation_landscape/resolve/2497d5bec26c626c7b3c4edc6e1fefc21b64f6c3/onnx/model.onnx" \
+  7a0adcfdb1715d3b0ff0f61486d8a181c33f4a208343a5abfccbc6540e872d24 \
+  "$HOME/.local/share/matrix-cam/selfie_segmentation_landscape.onnx"
+
+# Ship computer: UltraFace RFB-320 face detector from the ONNX model zoo
+# (github.com/onnx/models, Git LFS, hence media.githubusercontent.com), MIT; ~1.3 MB.
+fetch_model face \
+  "https://media.githubusercontent.com/media/onnx/models/4c46cd00fbdb7cd30b6c1c17ab54f2e1f4f7b177/validated/vision/body_analysis/ultraface/models/version-RFB-320.onnx" \
+  34cd7e60aeff28744c657de7a3dc64e872d506741de66987f3426f2b79f88017 \
+  "$HOME/.local/share/matrix-cam/ultraface-RFB-320.onnx"
 
 # --- Filter (~/scripts) + `matrix-cam` command (~/.local/bin, on PATH) ---
 mkdir -p "$HOME/scripts" "$HOME/.local/bin"
