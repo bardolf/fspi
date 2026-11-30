@@ -415,6 +415,17 @@ for ((i = 0; i < ${#MATRIXCAM_PAIRS[@]}; i += 2)); do
 done
 
 # =========================================================
+# Section 15: Optional - Matrix Cam in Rust (mirrors optional/matrix-cam-rs/setup.sh)
+# The binary is built from the repo (cargo), not copied, so only the unit is checked.
+# Skipped silently if the optional component was never installed.
+# =========================================================
+
+print_section "Optional: Matrix Cam in Rust"
+
+check_file "$SCRIPT_DIR/optional/matrix-cam-rs/files/matrix-cam-rs.service" \
+  "$HOME/.config/systemd/user/matrix-cam-rs.service" true
+
+# =========================================================
 # Summary
 # =========================================================
 

@@ -1,0 +1,20 @@
+[Unit]
+Description=Matrix Cam in Rust: webcam, blurred background and Matrix rain on the v4l2loopback device
+Documentation=file://%h/projects/fspi/optional/matrix-cam-rs/README.md
+# The same loopback device and real camera as the Python filter: starting one stops the other
+Conflicts=matrix-cam.service
+After=matrix-cam.service
+
+# On demand only (no [Install]). Uses the real camera (and the CPU) only while an app
+# reads the Matrix Cam device; otherwise it idles with a black picture.
+[Service]
+Type=notify
+NotifyAccess=main
+# Options, e.g. MATRIX_CAM_RS_ARGS="--rain --blur 16" (see matrix-cam-rs --help), in the
+# same env file as the Python filter's; `systemctl --user restart matrix-cam-rs` to apply.
+Environment=MATRIX_CAM_RS_ARGS=
+EnvironmentFile=-%h/.config/matrix-cam/env
+ExecStart=%h/.local/bin/matrix-cam-rs $MATRIX_CAM_RS_ARGS
+TimeoutStartSec=20
+Restart=no
+KillMode=mixed
