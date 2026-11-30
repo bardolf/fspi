@@ -197,11 +197,12 @@ helpers). Conventions and code style are documented in `AGENTS.md`.
   and overlays occasional Matrix digital rain. Start/stop is a deliberate
   `matrix-cam on|off` (while on it holds the real camera, so apps must pick
   "Matrix Cam"). The effects (rain on/off, a downpour, code vision that turns
-  the whole picture into flowing code, fireworks behind you, SCHVÁLENO /
-  ZAMÍTNUTO rubber stamps, ...) and filters
-  like the background blur are in a rofi menu on `$mod+Shift+m`;
-  `$mod+Ctrl+m` clears all effects at once but leaves the filters alone, and
-  `matrix-cam fx <id>` runs one from a terminal.
+  the whole picture into flowing code, fireworks behind you, fireworks that
+  write CRISP / CETIN, SCHVÁLENO / ZAMÍTNUTO rubber stamps, a déjà vu that
+  replays the last 1.5 s, a BRB card, ...) and filters like the background
+  blur are in a rofi menu on `$mod+Shift+m`, each with a fixed number (type it
+  + Enter); `$mod+Ctrl+m` clears all effects at once but leaves the filters
+  alone, and `matrix-cam fx <id|number>` runs one from a terminal.
   Installing the akmod pulls `kernel-devel-matched`, which drags in only the
   core of the newest kernel when the running one is behind; `setup.sh`
   completes such a kernel, otherwise it would boot without most drivers.

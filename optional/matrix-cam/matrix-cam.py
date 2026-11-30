@@ -19,6 +19,7 @@ Runtime control, through files in $XDG_RUNTIME_DIR (what `matrix-cam menu|fx|cle
   matrix-cam.menu  MENU as TSV, with which modes are on, for the rofi menu
 """
 import argparse
+import collections
 import os
 import queue
 import signal
@@ -48,9 +49,9 @@ EXTRA = list('0123456789Z:."=*+-<>|')
 # filter that is actually running can do. id = the command on the FIFO. The order here
 # does not matter: the menu puts "clear" first, the last pick second, the effects by
 # label, and the filters last in a section of their own.
-#   key:  the digit that runs it straight from the menu (and `matrix-cam fx <key>`). Fixed
+#   key:  its number: typed in the menu + Enter runs it (and `matrix-cam fx <key>`). Fixed
 #         per entry rather than by position, which shifts with the last pick, so the
-#         fingers can learn them: a new entry takes the next free digit, 0 is "clear".
+#         fingers can learn them: a new entry takes the next free number, 0 is "clear".
 #   kind: "once"   an effect that ends by itself
 #         "mode"   an effect that stays on until picked again (the menu shows on/off)
 #         "filter" like a mode, but part of the base picture rather than an effect:
@@ -68,8 +69,15 @@ MENU = (
   ("blur",      "5", "filter", "🌫️", "Background blur", "rozmazání pozadí rozostření"),
   ("approved",  "6", "once",   "✅",  "Stamp: SCHVÁLENO", "razítko schváleno souhlas ano ok approved lgtm"),
   ("rejected",  "7", "once",   "❌",  "Stamp: ZAMÍTNUTO", "razítko zamítnuto nesouhlas ne nope rejected"),
+  ("dejavu",    "8", "once",   "🐈",  "Déjà vu",         "dejavu kočka opakování znovu glitch chyba matrix"),
+  ("brb",       "9", "mode",   "☕",  "BRB: Hned jsem zpátky", "brb pryč hned jsem zpátky přestávka pauza káva away"),
+  ("fw_crisp", "10", "once",   "🎇",  "Fireworks: CRISP", "ohňostroj nápis crisp"),
+  ("fw_cetin", "11", "once",   "🎇",  "Fireworks: CETIN", "ohňostroj nápis cetin"),
 )
 KIND = {i: kind for i, _key, kind, *_ in MENU}
+
+# Fireworks that write a word: menu id -> the word
+WORDS = {"fw_crisp": "CRISP", "fw_cetin": "CETIN"}
 
 # Rubber stamps: menu id -> text, ink colour
 STAMPS = {
@@ -544,13 +552,19 @@ class Fireworks:
   GAIN = 1.3     # light one star adds per frame
   DIM = 0.78     # how much the background darkens at full show: dark sky, vivid colours
   GLOW = 0.9     # bloom strength
+  BACKDROP = 0.0  # darkening under the light, so it reads over a bright face too (0 = none)
 
   def __init__(self, w, h, fps, rng):
     self.w, self.h, self.fps, self.rng = w, h, fps, rng
     self.bw, self.bh = w // 2, h // 2
+    self.glow_lut = [min(255, int(v * self.GLOW)) for v in range(256)] * 3
+    self.shade_lut = [255 - int(min(255, v * 3) * self.BACKDROP) for v in range(256)]
+    self.reset()
+
+  def reset(self):
     self.buf = np.zeros((self.bh, self.bw, 3), np.float32)
-    self.launches = []   # seconds until each queued rocket goes up
-    self.rockets = []    # [x, y, x0, y0, x1, y1, t, duration, color index]
+    self.launches = []   # [seconds until the rocket goes up, payload for _launch]
+    self.rockets = []    # [x, y, x0, y0, x1, y1, t, duration, payload for _burst]
     self.pos = np.zeros((0, 2), np.float32)
     self.vel = np.zeros((0, 2), np.float32)
     self.col = np.zeros((0, 3), np.float32)
@@ -560,23 +574,30 @@ class Fireworks:
     self.flash = np.zeros(3, np.float32)
     self.env = 0.0       # night envelope 0..1
     self.afterglow = 0   # frames the buffer still fades after the last star died
-    self.glow_lut = [min(255, int(v * self.GLOW)) for v in range(256)] * 3
+
+  def _busy(self):
+    """Still going: the night stays. It lifts as soon as the last stars are dying out,
+    not after they are gone."""
+    return bool(self.launches or self.rockets or (self.age < 0.55 * self.life).any())
 
   @property
   def active(self):
-    return bool(self.launches or self.rockets or len(self.age) or self.afterglow or self.env > 0.005)
+    return bool(self._busy() or len(self.age) or self.afterglow or self.env > 0.005)
 
   def trigger(self):
     rng = self.rng
     # 7-9 rockets over ~2.8 s, the last three close together as a finale
     times = np.sort(rng.uniform(0.0, 2.2, size=int(rng.integers(4, 7))))
     finale = 2.5 + rng.uniform(0, 0.3)
-    self.launches += list(times) + [finale + rng.uniform(0, 0.25) for _ in range(3)]
+    self.launches += [[t, None] for t in times] + [[finale + rng.uniform(0, 0.25), None] for _ in range(3)]
 
   def stop(self):
-    self.__init__(self.w, self.h, self.fps, self.rng)
+    self.reset()
 
-  def _launch(self):
+  def _rocket(self, x0, y0, x1, y1, duration, payload):
+    self.rockets.append([x0, y0, x0, y0, x1, y1, 0.0, duration, payload])
+
+  def _launch(self, _payload):
     rng, w, h = self.rng, self.w, self.h
     # bursts land left and right of the head and above it, inside the middle of the
     # frame (Teams crops the tile edges); the person hides whatever bursts behind them
@@ -584,8 +605,16 @@ class Fireworks:
     x1 = w * (0.5 + side * rng.uniform(0.12, 0.33)) if rng.random() < 0.75 else w * rng.uniform(0.38, 0.62)
     y1 = h * rng.uniform(0.24, 0.42)
     x0 = x1 + rng.uniform(-0.05, 0.05) * w
-    self.rockets.append([x0, float(h), x0, float(h), x1, y1, 0.0, rng.uniform(0.75, 1.05),
-                         int(rng.integers(len(FW_COLORS)))])
+    self._rocket(x0, float(h), x1, y1, rng.uniform(0.75, 1.05), int(rng.integers(len(FW_COLORS))))
+
+  def _add_stars(self, pos, vel, col, life, drag):
+    n = len(pos)
+    self.pos = np.concatenate([self.pos, np.asarray(pos, np.float32)])
+    self.vel = np.concatenate([self.vel, np.asarray(vel, np.float32)])
+    self.col = np.concatenate([self.col, np.asarray(col, np.float32)])
+    self.age = np.concatenate([self.age, np.zeros(n, np.float32)])
+    self.life = np.concatenate([self.life, np.asarray(life, np.float32)])
+    self.drag = np.concatenate([self.drag, np.broadcast_to(np.float32(drag), (n,))])
 
   def _burst(self, x, y, ci):
     rng, h = self.rng, self.h
@@ -613,12 +642,7 @@ class Fireworks:
       if rng.random() < 0.5:  # two-tone
         col[rng.random(n) < 0.5] = FW_COLORS[(ci + int(rng.integers(1, len(FW_COLORS)))) % len(FW_COLORS)]
       life = rng.uniform(1.4, 2.0, n)
-    self.pos = np.concatenate([self.pos, np.tile((x, y), (n, 1)).astype(np.float32)])
-    self.vel = np.concatenate([self.vel, vel.astype(np.float32)])
-    self.col = np.concatenate([self.col, col])
-    self.age = np.concatenate([self.age, np.zeros(n, np.float32)])
-    self.life = np.concatenate([self.life, life.astype(np.float32)])
-    self.drag = np.concatenate([self.drag, np.full(n, drag, np.float32)])
+    self._add_stars(np.tile((x, y), (n, 1)), vel, col, life, drag)
     self.flash = np.maximum(self.flash, col.mean(0) * 0.12)
 
   def _splat(self, x, y, rgb):
@@ -626,11 +650,13 @@ class Fireworks:
     x, y = x * 0.5, y * 0.5
     x0, y0 = np.floor(x).astype(np.intp), np.floor(y).astype(np.intp)
     fx, fy = (x - x0)[:, None], (y - y0)[:, None]
-    for dx, dy, wgt in ((0, 0, (1 - fx) * (1 - fy)), (1, 0, fx * (1 - fy)),
-                        (0, 1, (1 - fx) * fy), (1, 1, fx * fy)):
-      xi, yi = x0 + dx, y0 + dy
-      ok = (xi >= 0) & (xi < self.bw) & (yi >= 0) & (yi < self.bh)
-      np.add.at(self.buf, (yi[ok], xi[ok]), rgb[ok] * wgt[ok])
+    # the four neighbours in one np.add.at call: its cost is mostly per call
+    xi = np.concatenate([x0, x0 + 1, x0, x0 + 1])
+    yi = np.concatenate([y0, y0, y0 + 1, y0 + 1])
+    val = np.concatenate([rgb * ((1 - fx) * (1 - fy)), rgb * (fx * (1 - fy)),
+                          rgb * ((1 - fx) * fy), rgb * (fx * fy)])
+    ok = (xi >= 0) & (xi < self.bw) & (yi >= 0) & (yi < self.bh)
+    np.add.at(self.buf.reshape(-1, 3), yi[ok] * self.bw + xi[ok], val[ok])
 
   def step(self):
     if not self.active:
@@ -639,10 +665,11 @@ class Fireworks:
     self.buf *= self.DECAY
     self.flash *= 0.72
 
-    self.launches = [t - dt for t in self.launches]
-    for _ in range(sum(t <= 0 for t in self.launches)):
-      self._launch()
-    self.launches = [t for t in self.launches if t > 0]
+    for ln in self.launches:
+      ln[0] -= dt
+      if ln[0] <= 0:
+        self._launch(ln[1])
+    self.launches = [ln for ln in self.launches if ln[0] > 0]
 
     # rockets: decelerating climb, a bright head drawn in sub-steps (a streak) and a
     # few dim gold sparks left behind
@@ -684,8 +711,7 @@ class Fireworks:
         self.pos, self.vel, self.col = self.pos[keep], self.vel[keep], self.col[keep]
         self.age, self.life, self.drag = self.age[keep], self.life[keep], self.drag[keep]
 
-    # the night lifts as soon as the last stars are dying out, not after they are gone
-    show = bool(self.launches or self.rockets or (self.age < 0.55 * self.life).any())
+    show = self._busy()
     if show or len(self.age):
       self.afterglow = int(0.6 * self.fps)
     elif self.afterglow:
@@ -695,10 +721,13 @@ class Fireworks:
     self.env += max(-rate, min(rate, target - self.env))
 
   def render(self, img, dim=1.0):
-    """Dims img (dim scales DIM) and lights it up with the burst flash in one colour
-    lookup, which returns a new image, then paints the fireworks onto that in place.
-    Upscaling and blending are the costly steps, so they only run on boxes around what
-    glows: one per run of lit columns (bursts left and right of the head = two boxes)."""
+    """The night and the light on the same picture (the background, for fireworks behind
+    the person)."""
+    return self.light(self.night(img, dim))
+
+  def night(self, img, dim=1.0):
+    """img dimmed (dim scales DIM) and lit up by the burst flash, in one colour lookup;
+    a new image, or img itself when there is nothing to do."""
     f = 1.0 - self.DIM * dim * (3 - 2 * self.env) * self.env ** 2  # smoothstep
     fl = self.flash * dim
     if f < 0.995 or fl.max() > 0.01:
@@ -706,6 +735,12 @@ class Fireworks:
       for c in fl * 255:  # dim, then screen-blend the flash colour over it
         lut += [int(v * f + c - v * f * c / 255) for v in range(256)]
       img = img.point(lut)
+    return img
+
+  def light(self, img):
+    """Paints the fireworks onto img in place. Upscaling and blending are the costly
+    steps, so they only run on boxes around what glows: one per run of lit columns
+    (bursts left and right of the head = two boxes)."""
     # Overexposure keeps the hue: where the brightest channel goes over 1, all three are
     # scaled down together. Clipping each channel on its own drifts every colour to white.
     b = self.buf
@@ -723,8 +758,150 @@ class Fireworks:
       light = ImageChops.add(crop, glow.resize(crop.size, Image.BILINEAR))
       full = (2 * x0, 2 * y0, 2 * x1, 2 * y1)
       region = img.crop(full)
+      if self.BACKDROP:  # a soft shadow around the light, like the rain has
+        shade = crop.convert("L").filter(ImageFilter.GaussianBlur(4)).point(self.shade_lut)
+        shade = shade.resize(region.size, Image.BILINEAR)  # one channel to upscale, not three
+        region = ImageChops.multiply(region, Image.merge("RGB", (shade, shade, shade)))
       img.paste(ImageChops.add(region, light.resize(region.size, Image.BILINEAR)), full[:2])
     return img
+
+
+FW_LETTER_COLORS = np.array([
+  (255, 195, 40), (0, 225, 255), (255, 40, 190), (40, 255, 90), (255, 110, 0), (165, 40, 255),
+], np.float32) / 255.0
+
+
+class WordFireworks(Fireworks):
+  """Fireworks that write a word: a rocket per letter, left to right, and each burst
+  throws its stars onto the shape of its letter, where they stay twinkling and dripping
+  embers, so the word looks like a long-exposure photo of fireworks. When the whole word
+  has shone for a while it burns out, sagging and crackling. The sky behind the person
+  goes dark as for the plain fireworks (night); the word itself is in front of the person
+  (light), big, over the upper part of the picture. ~8 s; picking it again starts over."""
+
+  HEIGHT = 0.34    # letter height, of the frame height
+  TOP = 0.07       # top edge of the word, of the frame height
+  WIDTH = 0.90     # widest the word may get, of the frame width
+  BACKDROP = 0.55  # the word goes over the face: a shadow under it keeps it readable
+  STAGGER = 0.55   # s between the letters
+  CLIMB = 0.4      # s a rocket climbs: a short one, from not far below its letter
+  FLY = 0.45       # s for the stars to reach their places in the letter
+  HOLD = 2.8       # s the whole word shines after the last letter is complete
+  OUT = 1.4        # s to burn out
+  DECAY = 0.78     # shorter trails than the plain fireworks: the letters must stay sharp
+  LGAIN = 0.35     # light a letter star adds per frame
+  DENSITY = 22     # px² of letter per star
+
+  def __init__(self, w, h, fps, rng):
+    self.font = load_font(200, "Red Hat Display:bold", "Noto Sans:bold", "DejaVu Sans:bold")
+    super().__init__(w, h, fps, rng)
+
+  def reset(self):
+    super().reset()
+    self._clear_letters()
+
+  def _clear_letters(self):
+    self.letters = []  # per letter: target points (N, 2), colour
+    self.home = np.zeros((0, 2), np.float32)    # every letter star: its place in the letter,
+    self.origin = np.zeros((0, 2), np.float32)  # where its burst threw it from,
+    self.born = np.zeros(0, np.float32)         # when (s on self.clock),
+    self.lcol = np.zeros((0, 3), np.float32)    # its colour
+    self.clock = 0.0
+    self.out_at = None  # when the word starts burning out
+
+  def _busy(self):
+    return super()._busy() or (self.out_at is not None and self.clock < self.out_at)
+
+  @property
+  def active(self):
+    return super().active or len(self.home) > 0 or self.out_at is not None
+
+  def trigger(self, word):
+    """Starts writing word (from the start, if a word is being written)."""
+    w, h, f, rng = self.w, self.h, self.font, self.rng
+    self.launches, self.rockets = [], []
+    self._clear_letters()
+    l, t, r, b = f.getbbox(word)
+    scale = min(self.HEIGHT * h / (b - t), self.WIDTH * w / (r - l))
+    mask = Image.new("L", (r - l + 4, b - t + 4), 0)
+    ImageDraw.Draw(mask).text((2 - l, 2 - t), word, font=f, fill=255)
+    ink = np.asarray(mask) > 127
+    ox, oy = (w - (r - l) * scale) / 2, self.TOP * h
+    for i in range(len(word)):  # each letter: its pixels between the advances
+      x0, x1 = int(f.getlength(word[:i]) - l + 2), int(np.ceil(f.getlength(word[:i + 1]) - l + 2))
+      ys, xs = np.nonzero(ink[:, x0:x1])
+      if not len(xs):
+        continue  # a space
+      n = int(np.clip(len(xs) * scale * scale / self.DENSITY, 120, 600))
+      pick = rng.choice(len(xs), size=min(n, len(xs)), replace=False)
+      pts = np.stack([ox + (xs[pick] + x0 - 2 + rng.random(len(pick))) * scale,
+                      oy + (ys[pick] - 2 + rng.random(len(pick))) * scale], 1).astype(np.float32)
+      self.launches.append([len(self.letters) * self.STAGGER, len(self.letters)])
+      self.letters.append((pts, FW_LETTER_COLORS[len(self.letters) % len(FW_LETTER_COLORS)]))
+    self.out_at = (len(self.letters) - 1) * self.STAGGER + self.CLIMB + self.FLY + self.HOLD
+
+  def _launch(self, li):
+    cx, cy = self.letters[li][0].mean(0)
+    self._rocket(cx + self.rng.uniform(-0.02, 0.02) * self.w, cy + 0.25 * self.h, cx, cy, self.CLIMB, li)
+
+  def _burst(self, x, y, li):
+    pts, col = self.letters[li]
+    n, rng = len(pts), self.rng
+    self.home = np.concatenate([self.home, pts])
+    self.origin = np.concatenate([self.origin, np.tile(np.float32((x, y)), (n, 1))])
+    self.born = np.concatenate([self.born, np.full(n, self.clock, np.float32)])
+    self.lcol = np.concatenate([self.lcol, np.tile(col, (n, 1))])
+    # plus a puff of loose stars around, so it reads as an explosion first
+    k = 60
+    ang = rng.uniform(0, 2 * np.pi, k)
+    vel = np.stack([np.cos(ang), np.sin(ang)], 1) * (rng.uniform(0.3, 1.0, k) * 0.10 * self.h * 2.5)[:, None]
+    self._add_stars(np.tile((x, y), (k, 1)), vel, np.tile(col, (k, 1)), rng.uniform(0.4, 0.8, k), 2.5)
+    self.flash = np.maximum(self.flash, col * 0.12)
+
+  def step(self):
+    super().step()
+    if self.out_at is None:
+      return
+    dt, rng, h = 1.0 / self.fps, self.rng, self.h
+    self.clock += dt
+    if not len(self.home):
+      return
+    age = self.clock - self.born
+    u = np.clip(age / self.FLY, 0.0, 1.0)
+    up = np.clip((age - dt) / self.FLY, 0.0, 1.0)
+    span = self.home - self.origin
+    pos = self.origin + span * (1 - (1 - u) ** 3)[:, None]  # thrown out fast, settling in
+    prev = self.origin + span * (1 - (1 - up) ** 3)[:, None]
+    flying = u < 1.0
+    n = len(age)
+    settled = ~flying
+    pos[settled] += rng.normal(0.0, 1.1, (int(settled.sum()), 2)).astype(np.float32)  # twinkle
+    bright = np.where(flying, 1.6, 0.55 + 0.45 * rng.random(n)).astype(np.float32)
+    col = self.lcol.copy()
+    col[settled & (rng.random(n) < 0.03)] = 1.0  # glitter: white sparks here and there
+    k = (self.clock - self.out_at) / self.OUT
+    if k > 0:  # burning out: fading, crackling, the letters sagging down
+      if k >= 1.0:
+        self._clear_letters()
+        return
+      bright *= (1.0 - k) ** 1.2
+      bright[(k > 0.3) & (rng.random(n) < 0.4)] = 0.0
+      sag = 0.5 * 0.25 * h * (self.clock - self.out_at) ** 2
+      pos[:, 1] += sag
+      prev[:, 1] += sag
+    rgb = col * (bright * self.LGAIN)[:, None]
+    if flying.any():  # streaks from the burst to the letter
+      for s in (1 / 3, 2 / 3):
+        mid = prev[flying] + (pos[flying] - prev[flying]) * s
+        self._splat(mid[:, 0], mid[:, 1], rgb[flying])
+    self._splat(pos[:, 0], pos[:, 1], rgb)
+    # embers dripping off the finished letters
+    drip = settled & (rng.random(n) < 0.012)
+    m = int(drip.sum())
+    if m and k <= 0:
+      vel = np.stack([rng.normal(0, 12, m), rng.uniform(5, 30, m)], 1)
+      self._add_stars(pos[drip], vel, self.lcol[drip] * 0.6 + FW_GOLD * 0.4, rng.uniform(0.6, 1.1, m), 0.8)
+    self.afterglow = int(0.6 * self.fps)
 
 
 # ---------------------------------------------------------------- shake
@@ -773,6 +950,11 @@ def fc_file(*patterns):
   return None
 
 
+def load_font(size, *patterns):
+  path = fc_file(*patterns)
+  return ImageFont.truetype(path, size) if path else ImageFont.load_default(size)
+
+
 class Stamp:
   """A rubber stamp slammed onto the picture: it drops from big and faint onto the lower
   middle of the frame (over the chest, so the face stays free), the picture jolts on the
@@ -789,8 +971,7 @@ class Stamp:
 
   def __init__(self, w, h, fps, rng, shake):
     self.w, self.h, self.fps, self.rng, self.shake = w, h, fps, rng, shake
-    path = fc_file("Red Hat Display:black", "Noto Sans:bold", "DejaVu Sans:bold")
-    self.font = ImageFont.truetype(path, 100) if path else ImageFont.load_default(100)
+    self.font = load_font(100, "Red Hat Display:black", "Noto Sans:bold", "DejaVu Sans:bold")
     # made up front (~25 ms each, a dropped frame if done on the trigger); a trigger only
     # turns one at a random angle
     self.faces = {kind: self._face(text, ink) for kind, (text, ink) in STAMPS.items()}
@@ -875,6 +1056,130 @@ class Stamp:
       mask = mask.point([int(v * alpha) for v in range(256)])
     img.paste(s, (round(self.cx - s.width / 2), round(self.cy - s.height / 2)), mask)
     return img
+
+
+# ---------------------------------------------------------------- déjà vu
+class DejaVu:
+  """"A glitch in the Matrix": the picture tears, the last SECONDS play once more (whatever
+  was on screen, effects included), and it tears back to live, like the black cat walking
+  by twice. Keeps the last SECONDS of output frames for it; those are only references to
+  frames that exist anyway (~125 MB at 720p), so it costs no work per frame."""
+
+  SECONDS = 1.5
+  GLITCH = 3  # frames of tearing on the way in and on the way out
+
+  def __init__(self, w, h, fps, rng):
+    self.w, self.h, self.rng = w, h, rng
+    self.past = collections.deque(maxlen=int(self.SECONDS * fps))
+    self.replay = None  # the frames being played again
+    self.i = 0
+
+  @property
+  def active(self):
+    return self.replay is not None
+
+  def trigger(self):
+    if self.replay is None and len(self.past) >= self.past.maxlen // 2:
+      self.replay, self.i = list(self.past), 0
+
+  def stop(self):
+    self.replay = None
+    self.past.clear()
+
+  def frame(self, live):
+    """Takes the live output frame (bytes) and returns the one to send."""
+    if self.replay is None:
+      self.past.append(live)
+      return live
+    g, n, i = self.GLITCH, len(self.replay), self.i
+    self.i += 1
+    if i < g:  # tearing into the past
+      return self._glitch(live if i < g - 1 else self.replay[0], (i + 1) / g)
+    if i < g + n:
+      return self.replay[i - g]
+    if i < 2 * g + n:  # and back
+      return self._glitch(live, 1.0 - (i - g - n) / g)
+    self.stop()  # fresh frames only, the next one does not replay this one
+    self.past.append(live)
+    return live
+
+  def _glitch(self, data, strength):
+    """A torn frame: colour channels apart, horizontal bands shifted, a green cast."""
+    rng, w, h = self.rng, self.w, self.h
+    img = Image.frombytes("RGB", (w, h), data)
+    r, g, b = img.split()
+    k = int(6 + 18 * strength)
+    img = Image.merge("RGB", (ImageChops.offset(r, k, 0), g, ImageChops.offset(b, -k, 0)))
+    for _ in range(int(rng.integers(4, 9))):
+      y, bh = int(rng.integers(0, h - 8)), int(rng.integers(6, 50))
+      band = img.crop((0, y, w, min(h, y + bh)))
+      img.paste(ImageChops.offset(band, int(rng.normal(0, 45 * strength)), 0), (0, y))
+    return Renderer.tint(img, 0.4 * strength).tobytes()
+
+
+# ---------------------------------------------------------------- be right back
+class Away:
+  """The "be right back" card: the whole picture blurred hard and dimmed (the room stays
+  private while you are gone), a big glowing BRB in Matrix green and the Czech line under
+  it. The glow breathes slowly, so the others can tell the picture is live, not frozen.
+  On while the "brb" mode is; fades in and out."""
+
+  TEXT = ("BRB", "Hned jsem zpátky")
+  BLUR = 48    # px
+  DIM = 0.45
+  FADE = 0.4   # s
+  BREATH = 2.4  # s per glow cycle
+
+  def __init__(self, w, h, fps):
+    self.w, self.h, self.dt = w, h, 1.0 / fps
+    self.on = False
+    self.level = 0.0  # 0 = the live picture .. 1 = the card
+    self.t = 0.0
+    self.dim_lut = [int(v * self.DIM) for v in range(256)] * 3
+    self._make()
+
+  def _make(self):
+    w, h = self.w, self.h
+    big = load_font(round(0.30 * h), "Red Hat Display:black", "Noto Sans:bold", "DejaVu Sans:bold")
+    small = load_font(round(0.065 * h), "Red Hat Display:bold", "Noto Sans:bold", "DejaVu Sans:bold")
+    (l1, t1, r1, b1), (l2, t2, r2, b2) = big.getbbox(self.TEXT[0]), small.getbbox(self.TEXT[1])
+    pad, gap = round(0.06 * h), round(0.045 * h)
+    W = max(r1 - l1, r2 - l2) + 2 * pad
+    H = (b1 - t1) + gap + (b2 - t2) + 2 * pad
+    head, line = Image.new("L", (W, H), 0), Image.new("L", (W, H), 0)
+    ImageDraw.Draw(head).text(((W - (r1 - l1)) / 2 - l1, pad - t1), self.TEXT[0], font=big, fill=255)
+    ImageDraw.Draw(line).text(((W - (r2 - l2)) / 2 - l2, pad + (b1 - t1) + gap - t2), self.TEXT[1],
+                              font=small, fill=255)
+    self.core = ImageChops.lighter(head, line)
+    self.glow = self.core.filter(ImageFilter.MaxFilter(7)).filter(ImageFilter.GaussianBlur(round(0.025 * h)))
+    # near-white BRB like the heads of the rain streams, the line in Matrix green
+    self.rgb = Image.composite(Image.new("RGB", (W, H), tuple(int(v) for v in HEAD)),
+                               Image.new("RGB", (W, H), (120, 255, 150)), head)
+    self.pos = ((w - W) // 2, (h - H) // 2)
+
+  @property
+  def active(self):
+    return self.on or self.level > 0.0
+
+  def stop(self):
+    self.on, self.level = False, 0.0
+
+  def step(self):
+    self.t += self.dt
+    target = 1.0 if self.on else 0.0
+    rate = self.dt / self.FADE
+    self.level += max(-rate, min(rate, target - self.level))
+
+  def render(self, img):
+    if self.level <= 0.0:
+      return img
+    card = blur_image(img, self.BLUR).point(self.dim_lut)
+    g = 0.55 + 0.35 * (0.5 + 0.5 * np.sin(2 * np.pi * self.t / self.BREATH))
+    mask = ImageChops.lighter(self.core, self.glow.point([int(v * g) for v in range(256)]))
+    card.paste(self.rgb, self.pos, mask)
+    if self.level < 1.0:
+      card = Image.blend(img, card, (3 - 2 * self.level) * self.level ** 2)  # smoothstep
+    return card
 
 
 # ---------------------------------------------------------------- I/O
@@ -1052,11 +1357,14 @@ def main():
   code = CodeVision(w, h, args.code_font_size, args.fps, np.random.default_rng(args.seed), args.code_seconds)
   st = State(ren.rows, ren.cols, ren.n_glyphs, args.fps, np.random.default_rng(args.seed))
   fw = Fireworks(w, h, args.fps, np.random.default_rng(args.seed))
+  wfw = WordFireworks(w, h, args.fps, np.random.default_rng(args.seed))
   shake = Shake(args.fps, np.random.default_rng(args.seed))
   stamp = Stamp(w, h, args.fps, np.random.default_rng(args.seed), shake)
+  dejavu = DejaVu(w, h, args.fps, np.random.default_rng(args.seed))
+  away = Away(w, h, args.fps)
   blur_radius = args.blur if args.blur > 0 else 12.0
   # the rain starts off (the menu turns it on), except in --demo, which shows everything
-  modes = {"rain": args.demo, "blur": seg is not None and args.blur > 0}
+  modes = {"rain": args.demo, "blur": seg is not None and args.blur > 0, "brb": False}
   hidden = () if seg else ("blur",)
 
   def run(cmd):
@@ -1070,14 +1378,21 @@ def main():
       code.trigger()
     elif cmd == "fireworks":
       fw.trigger()
+    elif cmd in WORDS:
+      wfw.trigger(WORDS[cmd])
     elif cmd in STAMPS:
       stamp.trigger(cmd)
+    elif cmd == "dejavu":
+      dejavu.trigger()
     elif cmd == "clear":
       clear_rain(st)
       code.stop()
       fw.stop()
+      wfw.stop()
       stamp.stop()
       shake.stop()
+      dejavu.stop()
+      away.stop()  # at once, no fade: it is the panic key
       on = [i for i in modes if KIND[i] == "mode" and modes[i]]  # filters stay as they are
       modes.update(dict.fromkeys(on, False))
       return bool(on)
@@ -1156,13 +1471,17 @@ def main():
         fw.trigger()
       code.step()
       fw.step()
+      wfw.step()
       stamp.step()
+      away.on = modes["brb"]
+      away.step()
       fx = tint > 0.01 or st.inten.max() >= 0.004
       if code.state == "on":  # the whole picture is code: skip the rain work
         fx = False
       # something to draw behind the person (needs the mask, and a background to draw on)
-      behind = person is not None and (fw.active or (fx and args.rain_behind))
-      if fx or bg is not None or behind or code.active or fw.active or stamp.active or shake.active:
+      behind = person is not None and (fw.active or wfw.active or (fx and args.rain_behind))
+      if fx or bg is not None or behind or code.active or fw.active or wfw.active or stamp.active \
+          or shake.active or away.active:
         if img is None:
           img = Image.frombytes("RGB", (w, h), buf)
         if fx:
@@ -1176,19 +1495,29 @@ def main():
             ren.overlay(bg, st)
           if fw.active:
             bg = fw.render(bg)
+          if wfw.active:
+            bg = wfw.night(bg)
           img = Image.composite(img, bg, person)
-        elif fw.active:  # no person mask: over everything, and dim the person less
-          img = fw.render(img, dim=0.5)
+        else:  # no person mask: over everything, and dim the person less
+          if fw.active:
+            img = fw.render(img, dim=0.5)
+          if wfw.active:
+            img = wfw.night(img, dim=0.5)
+        if wfw.active:  # the word in front of the person
+          img = wfw.light(img)
         if code.active:
           code.sample(img, person)
         if fx and not (seg and args.rain_behind):
           ren.overlay(img, st)
         if code.active:
           img = code.render(img)
+        if away.active:
+          img = away.render(img)
         if stamp.active:  # on top of everything, it is a stamp on the picture
           img = stamp.render(img)
         img = shake.apply(img)
         out_bytes = img.tobytes()
+      out_bytes = dejavu.frame(out_bytes)  # last: it replays what was sent
       dt = time.perf_counter() - t0
       spent += dt
       worst = max(worst, dt)

@@ -4,7 +4,7 @@
 #   on        start the filter as a user service: grabs the real camera, feeds "Matrix Cam"
 #   off       stop it and release the real camera
 #   status    is it running, which device, which effects are on, recent log
-#   menu      rofi menu of the effects: a digit runs one by its number, Enter
+#   menu      rofi menu of the effects: a number + Enter runs that one, Enter alone
 #             repeats the last pick                                 — sway: $mod+Shift+m
 #   fx <id>   run one effect by its id or number; without one, list them
 #   clear     all effects off at once, clean picture                — sway: $mod+Ctrl+m
@@ -98,7 +98,7 @@ list_fx() {
   while IFS=$'\t' read -r id key kind on emoji label _kw; do
     state=""
     [[ "$kind" == mode || "$kind" == filter ]] && { [[ "$on" == 1 ]] && state=" (on)" || state=" (off)"; }
-    printf '  %s  %-10s %s %s%s\n' "$key" "$id" "$emoji" "$label" "$state"
+    printf '  %2s  %-10s %s %s%s\n' "$key" "$id" "$emoji" "$label" "$state"
   done <"$MENU_FILE"
 }
 
@@ -123,7 +123,7 @@ menu() {
 
   local lines=() ids=() rows=() props=() active=() opts=()
   local -A by_key=()
-  local last="" line i id key kind on emoji label kw idx status=0 header=false
+  local last="" line i id key kind on emoji label kw idx out typed header=false
   [[ -r "$LAST_FILE" ]] && last=$(<"$LAST_FILE")
   [[ "$last" == clear ]] && last=""
   mapfile -t lines <"$MENU_FILE"
@@ -141,7 +141,7 @@ menu() {
       fi
     fi
     ids+=("$id")
-    rows+=("$key   $emoji  $label")
+    rows+=("$(printf '%2s' "$key")   $emoji  $label")
     props+=("meta"$'\x1f'"$kw")
     by_key[$key]=$id
   }
@@ -178,29 +178,21 @@ menu() {
   done < <(pick "filter")
   ((${#active[@]})) && opts+=(-a "$(IFS=,; echo "${active[*]}")")
 
-  # Digit keys run an entry by its number straight away: rofi exits with 10..18 for
-  # custom keys 1..9 and 19 for custom key 10, bound to 0. Digits then no longer go
-  # into the search, which the keywords never need.
-  for i in 1 2 3 4 5 6 7 8 9; do
-    opts+=(-kb-custom-"$i" "$i")
-  done
-  opts+=(-kb-custom-10 0)
-
-  idx=$(for i in "${!rows[@]}"; do printf '%s\0%s\n' "${rows[i]}" "${props[i]}"; done |
-    rofi -dmenu -i -normalize-match -no-custom -format i -p "$LABEL" \
-      -mesg "Number: run it at once · Enter: the selected one · or type to search" "${opts[@]}") || status=$?
-  case "$status" in
-    0)
-      [[ "$idx" =~ ^[0-9]+$ ]] && ((idx < ${#ids[@]})) || return 0
-      id=${ids[idx]}
-      ;;
-    1[0-9])
-      id=${by_key[$(((status - 9) % 10))]:-}
-      ;;
-    *)
-      return 0
-      ;;
-  esac
+  # rofi hands back the selected row and the typed text ("index|text"). Typed text that
+  # is exactly a number runs that entry, whichever row is selected: "1" + Enter is 1,
+  # although the rows of 10 and 11 match "1" too.
+  out=$(for i in "${!rows[@]}"; do printf '%s\0%s\n' "${rows[i]}" "${props[i]}"; done |
+    rofi -dmenu -i -normalize-match -no-custom -format 'i|f' -p "$LABEL" \
+      -mesg "Number + Enter, or type to search · Enter alone: the selected one" "${opts[@]}") || return 0
+  idx=${out%%|*}
+  typed=${out#*|}
+  if [[ "$typed" =~ ^[0-9]+$ ]]; then
+    id=${by_key[$((10#$typed))]:-}
+  elif [[ "$idx" =~ ^[0-9]+$ ]] && ((idx < ${#ids[@]})); then
+    id=${ids[idx]}
+  else
+    id=""
+  fi
   [[ -n "$id" ]] || return 0
 
   if [[ "$id" != clear ]]; then
