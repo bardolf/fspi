@@ -200,12 +200,16 @@ helpers). Conventions and code style are documented in `AGENTS.md`.
   the whole picture into flowing code, fireworks behind you, fireworks that
   write CRISP / CETIN, SCHVÁLENO / ZAMÍTNUTO rubber stamps, a déjà vu that
   replays the last 1.5 s, a BRB card, a "ship computer" with just your head on an
-  old CRT, found by a face detector, confetti, a ta-da spotlight, a hallelujah
-  halo, a mind-blown mushroom cloud out of your head, ...) and filters like the
-  background blur or a full privacy blur
-  are in a rofi menu on `$mod+Shift+m`, each with a fixed number (type it
-  + Enter); `$mod+Ctrl+m` clears all effects at once but leaves the filters
-  alone, and `matrix-cam fx <id|number>` runs one from a terminal.
+  old CRT, found by a face detector, confetti, a hallelujah
+  halo, a mind-blown mushroom cloud out of your head, winter snow with a hat on
+  your head, a Matrix-style name tag, delayed clones of you, a pixelated secret
+  witness, a news ticker with the weather in Prague and Brno and CETIN / PPF
+  press release headlines, meme-inspired pixel shades, a room on fire with "To
+  je v pohodě." and a top/bottom meme caption, ...) and on/off modes (rain,
+  BRB, a VHS tape look, the background blur, a full privacy blur, ...) are in a
+  rofi menu on `$mod+Shift+m`, each with a fixed number (type it + Enter);
+  `$mod+Ctrl+m` clears everything at once except the two blurs (a panic must
+  not reveal the room), and `matrix-cam fx <id|number>` runs one from a terminal.
   Installing the akmod pulls `kernel-devel-matched`, which drags in only the
   core of the newest kernel when the running one is behind; `setup.sh`
   completes such a kernel, otherwise it would boot without most drivers.

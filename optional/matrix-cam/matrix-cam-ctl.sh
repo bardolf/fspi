@@ -4,8 +4,8 @@
 #   on        start the filter as a user service: grabs the real camera, feeds "Matrix Cam"
 #   off       stop it and release the real camera
 #   status    is it running, which device, which effects are on, recent log
-#   menu      rofi menu of the effects: a number + Enter runs that one, Enter alone
-#             repeats the last pick                                 — sway: $mod+Shift+m
+#   menu      rofi menu of the effects, always in the same order (by number): a number
+#             + Enter runs that one                                 — sway: $mod+Shift+m
 #   fx <id>   run one effect by its id or number; without one, list them
 #   clear     all effects off at once, clean picture                — sway: $mod+Ctrl+m
 #   preview   watch the Matrix Cam output in ffplay
@@ -26,8 +26,6 @@ RUN_DIR="${XDG_RUNTIME_DIR:-/run/user/$UID}"
 PID_FILE="$RUN_DIR/matrix-cam.pid"
 CMD_FIFO="$RUN_DIR/matrix-cam.cmd"
 MENU_FILE="$RUN_DIR/matrix-cam.menu"
-# The last effect picked in the menu, preselected next time: the menu key + Enter repeats it.
-LAST_FILE="${XDG_STATE_HOME:-$HOME/.local/state}/matrix-cam/last"
 
 notify() {
   notify-send -a "$LABEL" -t 4000 "$LABEL" "$1" 2>/dev/null || true
@@ -121,12 +119,9 @@ menu() {
   fi
   need_filter
 
-  local lines=() ids=() rows=() props=() active=() opts=()
+  local ids=() rows=() props=() active=() opts=()
   local -A by_key=()
-  local last="" line i id key kind on emoji label kw idx out typed header=false
-  [[ -r "$LAST_FILE" ]] && last=$(<"$LAST_FILE")
-  [[ "$last" == clear ]] && last=""
-  mapfile -t lines <"$MENU_FILE"
+  local i id key kind on emoji label kw idx out typed
 
   # One rofi row; props are rofi row options (\0key\x1fvalue): the keywords go in as
   # invisible search terms (meta), see MENU in matrix-cam.py.
@@ -145,38 +140,33 @@ menu() {
     props+=("meta"$'\x1f'"$kw")
     by_key[$key]=$id
   }
-  # Lines of MENU_FILE with the given kinds, alphabetically by label, minus clear and
-  # the last pick. C collation: Czech would put "Ch..." after "H".
+  # Lines of MENU_FILE with the given kinds, by number.
   pick() {
-    awk -F'\t' -v kinds="$1" -v last="$last" \
-      'index(" " kinds " ", " " $3 " ") && $1 != "clear" && $1 != last' "$MENU_FILE" |
-      LC_ALL=C.UTF-8 sort -f -t $'\t' -k6,6
+    awk -F'\t' -v kinds="$1" 'index(" " kinds " ", " " $3 " ")' "$MENU_FILE" | sort -t $'\t' -k2,2n
   }
 
-  # "Clear all" first, the last pick second and preselected (Enter repeats it), the
-  # effects alphabetically, then the filters in a section of their own.
-  for line in "${lines[@]}"; do
-    [[ "${line%%$'\t'*}" == clear ]] && add_row "$line"
-  done
-  for line in "${lines[@]}"; do
-    if [[ -n "$last" && "${line%%$'\t'*}" == "$last" ]]; then
-      opts+=(-selected-row "${#ids[@]}")
+  # A section: a title row that cannot be picked, then its entries; nothing when empty.
+  section() {
+    local title=$1 kinds=$2 header=false line
+    while IFS= read -r line; do
+      if ! $header && [[ -n "$title" ]]; then
+        ids+=("")
+        rows+=("── $title ──")
+        props+=("nonselectable"$'\x1f'"true")
+        header=true
+      fi
       add_row "$line"
-    fi
-  done
-  while IFS= read -r line; do
-    add_row "$line"
-  done < <(pick "once mode action")
-  while IFS= read -r line; do
-    if ! $header; then
-      ids+=("")
-      rows+=("── Filters · Clear all leaves them as they are ──")
-      props+=("nonselectable"$'\x1f'"true")
-      header=true
-    fi
-    add_row "$line"
-  done < <(pick "filter")
+    done < <(pick "$kinds")
+  }
+
+  # Always the same order, so the eye learns where things are, each part by number: the
+  # effects (0 "Clear all" first), then everything switched on and off. The filters
+  # (the two blurs) are the ones Clear all leaves on: it must never reveal the room.
+  section "" "once action"
+  section "On/off · Clear all switches them off, except the two blurs" "mode filter"
   ((${#active[@]})) && opts+=(-a "$(IFS=,; echo "${active[*]}")")
+  # tall enough for the whole menu at once (rofi shows 15 rows by default), at most 30
+  opts+=(-l "$((${#rows[@]} < 30 ? ${#rows[@]} : 30))")
 
   # rofi hands back the selected row and the typed text ("index|text"). Typed text that
   # is exactly a number runs that entry, whichever row is selected: "1" + Enter is 1,
@@ -194,11 +184,6 @@ menu() {
     id=""
   fi
   [[ -n "$id" ]] || return 0
-
-  if [[ "$id" != clear ]]; then
-    mkdir -p "${LAST_FILE%/*}"
-    printf '%s\n' "$id" >"$LAST_FILE"
-  fi
   send "$id"
 }
 

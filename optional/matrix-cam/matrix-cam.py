@@ -20,8 +20,12 @@ Runtime control, through files in $XDG_RUNTIME_DIR (what `matrix-cam menu|fx|cle
 """
 import argparse
 import collections
+import html
+import json
 import os
+import pwd
 import queue
+import re
 import signal
 import socket
 import stat
@@ -29,6 +33,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.request
 from pathlib import Path
 
 import numpy as np
@@ -48,11 +53,12 @@ EXTRA = list('0123456789Z:."=*+-<>|')
 # Everything the menu (`matrix-cam menu`, $mod+Shift+m) offers. The running filter
 # publishes it to $XDG_RUNTIME_DIR/matrix-cam.menu, so the menu always shows what the
 # filter that is actually running can do. id = the command on the FIFO. The order here
-# does not matter: the menu puts "clear" first, the last pick second, the effects by
-# label, and the filters last in a section of their own.
+# does not matter: the menu lists the effects by number, then everything switched on and
+# off (modes and filters) by number in a section of its own.
 #   key:  its number: typed in the menu + Enter runs it (and `matrix-cam fx <key>`). Fixed
-#         per entry rather than by position, which shifts with the last pick, so the
-#         fingers can learn them: a new entry takes the next free number, 0 is "clear".
+#         per entry, so the fingers can learn them: 0 is "clear", the effects that end by
+#         themselves take 1-19, everything switched on and off 20 on (modes and filters
+#         together, one section of the menu); a new entry takes the next free number of its block.
 #   kind: "once"   an effect that ends by itself
 #         "mode"   an effect that stays on until picked again (the menu shows on/off)
 #         "filter" like a mode, but part of the base picture rather than an effect:
@@ -63,23 +69,31 @@ EXTRA = list('0123456789Z:."=*+-<>|')
 MENU = (
   # id          key  kind      emoji   label              keywords
   ("clear",     "0", "action", "🧹",  "Clear all",       "vše pryč vypnout čisto stop panika"),
-  ("rain",      "1", "mode",   "🌧️", "Digital rain",    "déšť matrix znaky"),
-  ("downpour",  "2", "once",   "⛈️", "Downpour",        "liják průtrž burst"),
-  ("code",      "3", "once",   "👁️", "Code vision",     "kód neo vidění"),
-  ("fireworks", "4", "once",   "🎆",  "Fireworks",       "ohňostroj oslava nadšení hurá juchů party"),
-  ("blur",      "5", "filter", "🌫️", "Background blur", "rozmazání pozadí rozostření"),
-  ("approved",  "6", "once",   "✅",  "Stamp: SCHVÁLENO", "razítko schváleno souhlas ano ok approved lgtm"),
-  ("rejected",  "7", "once",   "❌",  "Stamp: ZAMÍTNUTO", "razítko zamítnuto nesouhlas ne nope rejected"),
-  ("dejavu",    "8", "once",   "🐈",  "Déjà vu",         "dejavu kočka opakování znovu glitch chyba matrix"),
-  ("brb",       "9", "mode",   "☕",  "BRB: Hned jsem zpátky", "brb pryč hned jsem zpátky přestávka pauza káva away"),
-  ("fw_crisp", "10", "once",   "🎇",  "Fireworks: CRISP", "ohňostroj nápis crisp"),
-  ("fw_cetin", "11", "once",   "🎇",  "Fireworks: CETIN", "ohňostroj nápis cetin"),
-  ("ship",     "12", "mode",   "🖥️", "Ship computer (Holly)", "palubní počítač holly hlava obrazovka monitor crt retro loď"),
-  ("confetti", "13", "once",   "🎊",  "Confetti",        "konfety oslava hurá party gratulace"),
-  ("tada",     "14", "once",   "🔦",  "Ta-da spotlight", "tadá reflektor oznámení zhasnout spotlight"),
-  ("halo",     "15", "once",   "😇",  "Hallelujah",      "aleluja svatozář paprsky konečně funguje"),
-  ("mind",     "16", "once",   "🤯",  "Mind blown",      "mind blown atomovka atomový hřib bomba výbuch hlava wow"),
-  ("privacy",  "17", "filter", "🔒",  "Privacy blur",    "soukromí rozmazat skrýt schovat privacy"),
+  ("downpour",  "1", "once",   "⛈️", "Downpour",        "liják průtrž burst"),
+  ("code",      "2", "once",   "👁️", "Code vision",     "kód neo vidění"),
+  ("fireworks", "3", "once",   "🎆",  "Fireworks",       "ohňostroj oslava nadšení hurá juchů party"),
+  ("approved",  "4", "once",   "✅",  "Stamp: SCHVÁLENO", "razítko schváleno souhlas ano ok approved lgtm"),
+  ("rejected",  "5", "once",   "❌",  "Stamp: ZAMÍTNUTO", "razítko zamítnuto nesouhlas ne nope rejected"),
+  ("dejavu",    "6", "once",   "🐈",  "Déjà vu",         "dejavu kočka opakování znovu glitch chyba matrix"),
+  ("fw_crisp",  "7", "once",   "🎇",  "Fireworks: CRISP", "ohňostroj nápis crisp"),
+  ("fw_cetin",  "8", "once",   "🎇",  "Fireworks: CETIN", "ohňostroj nápis cetin"),
+  ("confetti",  "9", "once",   "🎊",  "Confetti",        "konfety oslava hurá party gratulace"),
+  ("halo",     "10", "once",   "😇",  "Hallelujah",      "aleluja svatozář paprsky konečně funguje"),
+  ("mind",     "11", "once",   "🤯",  "Mind blown",      "mind blown atomovka atomový hřib bomba výbuch hlava wow"),
+  ("nametag",  "12", "once",   "🪪",  "Name tag",        "jmenovka jméno představení name"),
+  ("clones",   "13", "once",   "👥",  "Clones",          "klonování klony kopie dvojníci"),
+  ("shades",   "14", "once",   "🕶️", "Deal with it",    "brýle sluneční deal with it cool meme"),
+  ("onfire",   "15", "once",   "🔥",  "On fire: To je v pohodě", "hoří oheň požár pohoda v pohodě meme"),
+  ("caption",  "16", "once",   "💬",  "Meme caption",    "nápis meme meeting email e-mail text"),
+  ("rain",     "20", "mode",   "🌧️", "Digital rain",    "déšť matrix znaky"),
+  ("brb",      "21", "mode",   "☕",  "BRB: Hned jsem zpátky", "brb pryč hned jsem zpátky přestávka pauza káva away"),
+  ("ship",     "22", "mode",   "🖥️", "Ship computer (Holly)", "palubní počítač holly hlava obrazovka monitor crt retro loď"),
+  ("winter",   "23", "mode",   "❄️", "Winter: snow + hat", "zima sníh čepice vánoce prosinec"),
+  ("witness",  "24", "mode",   "🕵️", "Secret witness",  "utajený svědek pixely anonym rozpixelovat"),
+  ("ticker",   "25", "mode",   "📰",  "News ticker",     "zprávy zpravodajství počasí ticker cetin ppf praha brno"),
+  ("blur",     "26", "filter", "🌫️", "Background blur", "rozmazání pozadí rozostření"),
+  ("privacy",  "27", "filter", "🔒",  "Privacy blur",    "soukromí rozmazat skrýt schovat privacy"),
+  ("vhs",      "28", "mode",   "📼",  "VHS look",        "vhs kazeta video retro osmdesátky stará kamera"),
 )
 KIND = {i: kind for i, _key, kind, *_ in MENU}
 
@@ -1241,6 +1255,7 @@ class ShipComputer:
     self.on = False
     self.state, self.t = "off", 0.0  # off | opening | on | closing
     self.box = None  # smoothed face box
+    self.dy = 0.0    # smoothed vertical shift that centres what is visible of the head
     # the glass: scanlines (soft, period 4 px, so they do not shimmer when scaled down),
     # a vignette and rounded corners; multiplied over the head, and the empty screen
     y, x = np.mgrid[0:h, 0:w].astype(np.float32)
@@ -1252,6 +1267,7 @@ class ShipComputer:
     self.screen = Image.merge("RGB", (screen, screen, screen))
     self.glass = ImageChops.multiply(Image.new("RGB", (w, h), self.GLASS), self.screen)
     self.glow_lut = [int(v * 0.3) for v in range(256)] * 3
+    self.vis_lut = [255 if v > 40 else 0 for v in range(256)]
     self.band_lut = [min(255, int(v * 1.12) + 3) for v in range(256)] * 3
 
   @property
@@ -1316,7 +1332,21 @@ class ShipComputer:
     if person is not None:
       alpha = ImageChops.multiply(alpha, self._grab(person, src, size))
     head = head.convert("RGB", self._matrix(0.95 * self.rng.uniform(0.95, 1.0)))  # with a flicker
-    box = (X0, Y0, X1, Y1)
+    # Centre what is really visible, the oval as the person mask cuts it (short hair, a
+    # high collar), not the oval itself: shift it all vertically, smoothly, and clip
+    # whatever the shift pushes past the edge.
+    vis = alpha.point(self.vis_lut).getbbox()
+    if vis:
+      self.dy += 0.2 * (h / 2 - (Y0 + (vis[1] + vis[3]) / 2) - self.dy)
+    dy = int(round(self.dy))
+    cut_top, cut_bottom = max(0, -(Y0 + dy)), max(0, Y1 + dy - h)
+    if size[1] - cut_top - cut_bottom < 8:
+      return out
+    if cut_top or cut_bottom:
+      crop = (0, cut_top, size[0], size[1] - cut_bottom)
+      head, alpha = head.crop(crop), alpha.crop(crop)
+      size = head.size
+    box = (X0, Y0 + dy + cut_top, X1, Y0 + dy + cut_top + size[1])
     region = out.crop(box)
     region.paste(head, (0, 0), alpha)
     glow = region.reduce(4).filter(ImageFilter.GaussianBlur(4)).resize(size, Image.BILINEAR).point(self.glow_lut)
@@ -1463,66 +1493,6 @@ class Confetti:
     for poly, col in zip(corners.reshape(-1, 8).tolist(), cols.tolist()):
       d.polygon(poly, fill=tuple(col))
     return img
-
-
-# ---------------------------------------------------------------- ta-da
-class Spotlight:
-  """"Ta-da": the room goes dark at once, as if the lights went out, and a spotlight falls on
-  you from above: a soft pool on your head and shoulders, a faint beam through the haze, a
-  few sparkles twinkling around your head. For announcements. ~5 s."""
-
-  DARK = 0.2  # what is left of the light outside the pool
-  ON, HOLD, OFF = 0.12, 4.2, 0.8
-
-  def __init__(self, w, h, fps, rng):
-    self.w, self.h, self.dt, self.rng = w, h, 1.0 / fps, rng
-    self.t = None
-
-  @property
-  def active(self):
-    return self.t is not None
-
-  def stop(self):
-    self.t = None
-
-  def trigger(self):
-    self.t = 0.0
-    n = 9
-    self.spark = np.stack([self.rng.uniform(0, 2 * np.pi, n), self.rng.uniform(1.0, 1.6, n),
-                           self.rng.uniform(0, 2 * np.pi, n), self.rng.uniform(0.6, 1.0, n)], 1)
-
-  def step(self):
-    if self.t is not None:
-      self.t += self.dt
-      if self.t >= self.ON + self.HOLD + self.OFF:
-        self.t = None
-
-  def render(self, img, head):
-    t = self.t
-    e = t / self.ON if t < self.ON else 1.0 if t < self.ON + self.HOLD else 1.0 - (t - self.ON - self.HOLD) / self.OFF
-    e = max(0.0, min(1.0, e))
-    w, h, q = self.w, self.h, 4
-    cx, top, fw, fh = head
-    pcy, prx, pry = top + 1.3 * fh, 1.8 * fw, 2.0 * fh  # the pool: head and shoulders
-    m = Image.new("L", (w // q, h // q), 0)
-    d = ImageDraw.Draw(m)
-    d.polygon([((cx - 0.3 * fw) / q, -5), ((cx + 0.3 * fw) / q, -5),
-               ((cx + 0.9 * prx) / q, pcy / q), ((cx - 0.9 * prx) / q, pcy / q)], fill=80)  # the beam
-    d.ellipse(((cx - prx) / q, (pcy - pry) / q, (cx + prx) / q, (pcy + pry) / q), fill=255)
-    m = m.filter(ImageFilter.GaussianBlur(0.05 * h / q)).resize((w, h), Image.BILINEAR)
-    f = 1.0 - e * (1.0 - self.DARK)
-    out = Image.composite(img, img.point([int(v * f) for v in range(256)] * 3), m)
-    if e > 0.9 and t > 0.4:  # sparkles: four-pointed stars twinkling around the head
-      d = ImageDraw.Draw(out)
-      for ang, dist, ph, size in self.spark.tolist():
-        x, y = cx + np.cos(ang) * dist * fw * 0.8, top + 0.5 * fh + np.sin(ang) * dist * fh * 0.7
-        L = size * 0.05 * h * max(0.0, np.sin(t * 5 + ph))
-        if L > 2:
-          d.line((x - L, y, x + L, y), fill=(255, 250, 225), width=3)
-          d.line((x, y - L, x, y + L), fill=(255, 250, 225), width=3)
-          d.line((x - L / 3, y - L / 3, x + L / 3, y + L / 3), fill=(255, 250, 225), width=2)
-          d.line((x - L / 3, y + L / 3, x + L / 3, y - L / 3), fill=(255, 250, 225), width=2)
-    return out
 
 
 # ---------------------------------------------------------------- hallelujah
@@ -1795,6 +1765,848 @@ class Privacy:
     return blurred if self.level >= 1.0 else Image.blend(img, blurred, self.level)
 
 
+# ---------------------------------------------------------------- winter
+def make_hat(width):
+  """A red winter hat with a white fur brim and a pompom on a tip flopping to the right,
+  RGBA, width px wide; returns (hat, y of the middle of the brim)."""
+  W, H = 400, 330
+  img = Image.new("RGBA", (W, H))
+  d = ImageDraw.Draw(img)
+  red, dark, white, shade = (205, 25, 35, 255), (150, 12, 25, 255), (250, 250, 250, 255), (205, 210, 220, 255)
+  d.polygon([(48, 258), (352, 258), (300, 120), (262, 62), (205, 40), (150, 70)], fill=red)  # the cone
+  d.polygon([(262, 62), (300, 120), (352, 258), (290, 258), (255, 130)], fill=dark)        # its shaded side
+  d.polygon([(205, 40), (262, 62), (318, 92), (345, 140), (322, 150), (300, 118), (258, 92)], fill=red)  # the tip
+  d.polygon([(300, 118), (322, 150), (345, 140), (330, 160)], fill=dark)
+  for x in range(26, 378, 14):  # the fluffy brim: overlapping blobs
+    d.ellipse((x - 20, 232, x + 20, 300), fill=shade)
+    d.ellipse((x - 18, 226, x + 18, 290), fill=white)
+  d.ellipse((310, 125, 380, 195), fill=shade)  # the pompom
+  d.ellipse((310, 121, 374, 185), fill=white)
+  s = width / W
+  return img.resize((max(1, int(W * s)), max(1, int(H * s))), Image.LANCZOS), 262 * s
+
+
+class Winter:
+  """Winter: snow falling behind you (and a few bigger flakes in front, closer to the
+  camera) and a red winter hat that drops onto your head and stays on it. Stays on until
+  picked again; then the snow stops and falls out and the hat flies off."""
+
+  BACK, FRONT = 260, 50  # flakes
+  DROP = 0.45            # s for the hat to drop on (and to fly off)
+
+  def __init__(self, w, h, fps, rng):
+    self.w, self.h, self.dt, self.rng = w, h, 1.0 / fps, rng
+    self.on, self.was_on, self.t, self.hat_k = False, False, 0.0, 0.0  # hat_k: 0 = off above the frame .. 1 = on the head
+    self.back = self._flakes(self.BACK, 1.5, 3.5)
+    self.front = self._flakes(self.FRONT, 4.0, 7.0)
+    self.hat, self.hat_fw = None, 0.0
+
+  def _flakes(self, n, r0, r1):
+    rng = self.rng
+    r = rng.uniform(r0, r1, n)
+    return {"x": rng.uniform(0, self.w, n), "y": np.full(n, self.h + 20.0),  # out of the picture till on
+            "r": r, "v": (0.035 + 0.025 * r) * self.h, "ph": rng.uniform(0, 2 * np.pi, n)}
+
+  @property
+  def active(self):
+    return self.on or self.hat_k > 0 or any((f["y"] < self.h + 10).any() for f in (self.back, self.front))
+
+  def stop(self):
+    self.on, self.hat_k = False, 0.0
+    for f in (self.back, self.front):
+      f["y"][:] = self.h + 20
+
+  def step(self):
+    if not self.active:
+      return
+    dt, h = self.dt, self.h
+    self.t += dt
+    if self.on and not self.was_on:  # switched on: a fresh snowfall from above the frame
+      for f in (self.back, self.front):
+        f["y"][:] = self.rng.uniform(-h, 0, len(f["y"]))
+        f["x"][:] = self.rng.uniform(0, self.w, len(f["x"]))
+    self.was_on = self.on
+    for f in (self.back, self.front):
+      f["y"] += f["v"] * dt
+      f["x"] += np.sin(self.t * 1.1 + f["ph"]) * 0.03 * h * dt  # drifting
+      gone = f["y"] > h + 10
+      if self.on and gone.any():  # while on, flakes that fell out start again at the top
+        f["y"][gone] = self.rng.uniform(-40, -5, int(gone.sum()))
+        f["x"][gone] = self.rng.uniform(0, self.w, int(gone.sum()))
+    self.hat_k = min(1.0, self.hat_k + dt / self.DROP) if self.on else max(0.0, self.hat_k - dt / self.DROP)
+
+  def _draw(self, img, f, colour):
+    d = ImageDraw.Draw(img)
+    on = f["y"] < self.h + 10
+    for x, y, r in zip(f["x"][on].tolist(), f["y"][on].tolist(), f["r"][on].tolist()):
+      d.ellipse((x - r, y - r, x + r, y + r), fill=colour)
+
+  def snow_behind(self, bg):
+    self._draw(bg, self.back, (222, 228, 240))  # farther: a touch greyer
+    return bg
+
+  def front_and_hat(self, img, head):
+    if self.hat_k > 0:
+      cx, top, fw, fh = head
+      if self.hat is None or abs(fw - self.hat_fw) > 0.08 * fw:  # remade only when the head size changes
+        self.hat, self.brim = make_hat(1.45 * fw)
+        self.hat_fw = fw
+      y = top + 0.55 * fh - self.brim  # the brim low on the forehead
+      y -= (1 - self.hat_k) ** 2 * (y + self.hat.height)  # dropping in from above the frame / flying off
+      img.paste(self.hat, (int(cx - self.hat.width / 2), int(y)), self.hat)
+    self._draw(img, self.front, (245, 248, 255))
+    return img
+
+
+# ---------------------------------------------------------------- name tag
+SCRAMBLE = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789#$%&@*+=<>"
+
+
+def default_name():
+  """MATRIX_CAM_NAME, else the full name of the user account."""
+  name = os.environ.get("MATRIX_CAM_NAME", "").strip()
+  if not name:
+    try:
+      name = pwd.getpwuid(os.getuid()).pw_gecos.split(",")[0].strip()
+    except KeyError:
+      name = ""
+  return name or os.environ.get("USER", "")
+
+
+class NameTag:
+  """Name tag, a lower third: a dark bar slides in from the left and your name decodes into
+  it out of scrambled glyphs, Matrix style, left to right, the role under it right after;
+  it holds, scrambles away and slides out. Name and role: MATRIX_CAM_NAME and
+  MATRIX_CAM_ROLE (in ~/.config/matrix-cam/env), the name defaulting to the full name of
+  the user account. Placed above the bottom edge, where the apps put their own name label. ~7 s."""
+
+  SLIDE, STEP, LEAD = 0.3, 0.06, 0.3  # s: bar in, between letters, scrambling before a letter settles
+  HOLD_TO, OUT = 5.4, 0.7
+
+  def __init__(self, w, h, fps, rng):
+    self.w, self.h, self.dt, self.rng = w, h, 1.0 / fps, rng
+    self.name, self.role = default_name(), os.environ.get("MATRIX_CAM_ROLE", "").strip()
+    self.f1 = load_font(round(0.08 * h), "Red Hat Display:bold", "Noto Sans:bold", "DejaVu Sans:bold")
+    self.f2 = load_font(round(0.048 * h), "Red Hat Display:medium", "Noto Sans", "DejaVu Sans")
+    self.t = None
+
+  @property
+  def active(self):
+    return self.t is not None
+
+  def stop(self):
+    self.t = None
+
+  def trigger(self):
+    if self.name or self.role:
+      self.t = 0.0
+
+  def step(self):
+    if self.t is not None:
+      self.t += self.dt
+      if self.t >= self.HOLD_TO + self.OUT + self.SLIDE:
+        self.t = None
+
+  def _line(self, d, text, font, x, y, start, t):
+    """One line, each letter scrambling until its turn and then settling; scrambling
+    away again (right to left) at the end."""
+    rng = self.rng
+    for i, ch in enumerate(text):
+      settle = start + self.STEP * i + self.LEAD
+      if t < start + self.STEP * i:
+        continue  # not there yet
+      out = self.HOLD_TO + self.STEP * 0.5 * (len(text) - 1 - i)
+      if t >= out + 0.25:
+        continue  # gone
+      cx = x + font.getlength(text[:i])
+      if ch == " ":
+        continue
+      if t < settle or t >= out:
+        g = SCRAMBLE[int(rng.integers(len(SCRAMBLE)))]
+        cw = font.getlength(ch)
+        d.text((cx + (cw - font.getlength(g)) / 2, y), g, font=font,
+               fill=(40, 255, 90, 255) if rng.random() < 0.7 else (200, 255, 215, 255))
+      else:
+        d.text((cx, y), ch, font=font, fill=(240, 255, 245, 255))
+
+  def render(self, img):
+    t, w, h = self.t, self.w, self.h
+    pad, gap = round(0.022 * h), round(0.008 * h)
+    l1, t1, r1, b1 = self.f1.getbbox(self.name or " ")
+    l2, t2, r2, b2 = self.f2.getbbox(self.role or " ")
+    tw = max(self.f1.getlength(self.name), self.f2.getlength(self.role) if self.role else 0)
+    bw = int(tw + 2 * pad + 10)
+    bh = int((b1 - t1) + (gap + b2 - t2 if self.role else 0) + 2 * pad)
+    bar = Image.new("RGBA", (bw, bh))
+    d = ImageDraw.Draw(bar)
+    d.rounded_rectangle((0, 0, bw - 1, bh - 1), radius=8, fill=(0, 12, 4, 165))
+    d.rectangle((0, 0, 5, bh - 1), fill=(40, 255, 90, 235))  # the green edge
+    self._line(d, self.name, self.f1, pad + 10, pad - t1, self.SLIDE, t)
+    if self.role:  # starts while the name is still settling
+      self._line(d, self.role, self.f2, pad + 10, pad + (b1 - t1) + gap - t2,
+                 self.SLIDE + self.STEP * len(self.name) * 0.5, t)
+    # slides in from the left edge and back out
+    end = self.HOLD_TO + self.OUT
+    k = min(1.0, t / self.SLIDE) if t < end else max(0.0, 1.0 - (t - end) / self.SLIDE)
+    k = 1 - (1 - k) ** 3
+    x = int(0.06 * w - (1 - k) * (bw + 0.06 * w))
+    img.paste(bar, (x, int(0.80 * h - bh)), bar)
+    return img
+
+
+# ---------------------------------------------------------------- clones
+class Clones:
+  """Clones: two copies of you build up left and right behind you, a little smaller (farther
+  back) and a moment late, like echoes: they move as you did a quarter and half a second
+  ago. Green as they materialise, almost natural while they stay; then they fall apart
+  top-down into digital rain. ~5.5 s."""
+
+  CLONES = ((-0.3, 8), (0.3, 15))  # (offset of the frame width, delay in frames)
+  SCALE = 0.86
+  IN, HOLD_TO, OUT = 0.7, 3.8, 1.4
+
+  def __init__(self, w, h, fps, rng, rain_st, ren):
+    self.w, self.h, self.dt, self.rng = w, h, 1.0 / fps, rng
+    self.st, self.ren = rain_st, ren
+    self.past = collections.deque(maxlen=16)  # (camera, person mask), while running
+    self.t = None
+
+  @property
+  def active(self):
+    return self.t is not None
+
+  def stop(self):
+    self.t = None
+    self.past.clear()
+
+  def trigger(self):
+    self.t = 0.0
+
+  def step(self):
+    if self.t is not None:
+      self.t += self.dt
+      if self.t >= self.HOLD_TO + self.OUT:
+        self.stop()
+
+  def render(self, bg, raw, person):
+    """The clones on the background (behind the person); bg in place."""
+    self.past.append((raw, person))
+    t, w, h = self.t, self.w, self.h
+    for off, delay in self.CLONES:
+      cam, mask = self.past[max(0, len(self.past) - 1 - delay)]
+      box = mask.reduce(4).point([255 if v > 60 else 0 for v in range(256)]).getbbox()
+      if not box:
+        continue
+      box = tuple(v * 4 for v in box)
+      sw, sh = int((box[2] - box[0]) * self.SCALE), int((box[3] - box[1]) * self.SCALE)
+      if sw < 8 or sh < 8:
+        continue
+      rgb = cam.crop(box).resize((sw, sh), Image.BILINEAR)
+      alpha = mask.crop(box).resize((sw, sh), Image.BILINEAR)
+      x = int(box[0] + (box[2] - box[0] - sw) / 2 + off * w)
+      y = box[3] - sh  # standing on the same floor, so farther back
+      if t < self.IN:  # materialising: green and flickering in
+        g, a = 1.0 - 0.7 * t / self.IN, (t / self.IN) * (0.7 + 0.3 * self.rng.random())
+      elif t < self.HOLD_TO:
+        g, a = 0.3, 0.95
+      else:  # falling apart: wiped away from the top, drops of rain where it goes
+        u = (t - self.HOLD_TO) / self.OUT
+        g, a = 0.3 + 0.7 * min(1.0, 2 * u), 0.95
+        front = int(u * 1.15 * sh)
+        alpha.paste(0, (0, 0, sw, min(sh, front)))
+        self._rain(x, x + sw)
+      rgb = Renderer.tint(rgb, g).point([int(v * 0.85) for v in range(256)] * 3)
+      if a < 1.0:
+        alpha = alpha.point([int(v * a) for v in range(256)])
+      bg.paste(rgb, (x, y), alpha)
+    return bg
+
+  def _rain(self, x0, x1):
+    ren, st = self.ren, self.st
+    c0, c1 = max(0, (x0 - ren.ox) // ren.cw), min(st.cols - 1, (x1 - ren.ox) // ren.cw)
+    for _ in range(3):
+      d = Drop(st, fast=True)
+      d.col = int(self.rng.integers(c0, c1 + 1))
+      st.effects.append(d)
+
+
+# ---------------------------------------------------------------- secret witness
+class Witness:
+  """Secret witness, as on the news: your face pixelated into big blocks (following you,
+  the face detector runs on every frame meanwhile) and a caption at the bottom. Stays on
+  until picked again."""
+
+  CAPTION = "UTAJENÝ SVĚDEK"
+
+  def __init__(self, w, h):
+    self.w, self.h = w, h
+    self.on = False
+    self.font = load_font(round(0.045 * h), "Red Hat Display:bold", "Noto Sans:bold", "DejaVu Sans:bold")
+
+  @property
+  def active(self):
+    return self.on
+
+  def render(self, img, head):
+    w, h = self.w, self.h
+    cx, top, fw, fh = head
+    # the head with the hair, as an oval of big blocks
+    bw, bh = 1.5 * fw, 1.75 * fh
+    x0, y0 = int(cx - bw / 2), int(top + 0.45 * fh - bh / 2 + 0.25 * fh)
+    x1, y1 = int(x0 + bw), int(y0 + bh)
+    x0, y0, x1, y1 = max(0, x0), max(0, y0), min(w, x1), min(h, y1)
+    if x1 - x0 > 8 and y1 - y0 > 8:
+      crop = img.crop((x0, y0, x1, y1))
+      block = max(10, int(fw / 6))
+      small = crop.resize((max(1, crop.width // block), max(1, crop.height // block)), Image.BOX)
+      mosaic = small.resize(crop.size, Image.NEAREST)
+      oval = Image.new("L", crop.size, 0)
+      ImageDraw.Draw(oval).ellipse((0, 0, crop.width - 1, crop.height - 1), fill=255)
+      img.paste(mosaic, (x0, y0), oval)
+    # the caption
+    d = ImageDraw.Draw(img)
+    l, t, r, b = self.font.getbbox(self.CAPTION)
+    pw, ph = round(0.02 * h), round(0.012 * h)
+    bx, by = (w - (r - l)) // 2 - pw, int(0.84 * h)
+    d.rectangle((bx, by, bx + (r - l) + 2 * pw, by + (b - t) + 2 * ph), fill=(15, 15, 18))
+    d.text((bx + pw - l, by + ph - t), self.CAPTION, font=self.font, fill=(245, 245, 245))
+    return img
+
+
+# ---------------------------------------------------------------- news ticker
+WMO = {  # Open-Meteo weather codes, in Czech for the ticker
+  0: "jasno", 1: "skoro jasno", 2: "polojasno", 3: "zataženo", 45: "mlha", 48: "námraza",
+  51: "mrholení", 53: "mrholení", 55: "mrholení", 56: "mrznoucí mrholení", 57: "mrznoucí mrholení",
+  61: "slabý déšť", 63: "déšť", 65: "silný déšť", 66: "mrznoucí déšť", 67: "mrznoucí déšť",
+  71: "slabé sněžení", 73: "sněžení", 75: "silné sněžení", 77: "sněhová zrna",
+  80: "přeháňky", 81: "přeháňky", 82: "silné přeháňky", 85: "sněhové přeháňky", 86: "sněhové přeháňky",
+  95: "bouřka", 96: "bouřka s kroupami", 99: "bouřka s kroupami",
+}
+CITIES = (("Praha", 50.088, 14.42), ("Brno", 49.195, 16.608))
+CETIN_NEWS = "https://www.cetin.cz/o-nas/pro-media/tiskove-zpravy"
+PPF_NEWS = "https://www.ppf.eu/cs/pro-media/tiskove-zpravy"
+
+
+def fetch(url):
+  req = urllib.request.Request(url, headers={"User-Agent": "matrix-cam/1.0"})
+  with urllib.request.urlopen(req, timeout=10) as r:
+    return r.read().decode("utf-8", errors="replace")
+
+
+def ticker_items():
+  """The crawl: the weather now in Prague and Brno, then the latest press release headlines
+  of CETIN and PPF (titles only). Whatever fails is left out."""
+  items = []
+  for city, lat, lon in CITIES:
+    try:
+      cur = json.loads(fetch(f"https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}"
+                             "&current=temperature_2m,weather_code,wind_speed_10m&timezone=Europe%2FPrague"))["current"]
+      items.append(f"{city} {round(cur['temperature_2m'])} °C, {WMO.get(cur['weather_code'], '')}, "
+                   f"vítr {round(cur['wind_speed_10m'])} km/h")
+    except Exception as e:
+      print(f"matrix-cam: ticker: weather for {city} failed ({e})", file=sys.stderr)
+  try:  # Liferay fragments: an articleDate span, then the articleHeading
+    page = fetch(CETIN_NEWS)
+    pairs = re.findall(r'data-lfr-editable-id="articleDate"[^>]*>\s*([^<]+?)\s*<.*?'
+                       r'data-lfr-editable-id="articleHeading"[^>]*>\s*([^<]+?)\s*<', page, re.S)
+    items += [f"CETIN {d}: {' '.join(html.unescape(t).split())}" for d, t in pairs[:4]]
+  except Exception as e:
+    print(f"matrix-cam: ticker: CETIN news failed ({e})", file=sys.stderr)
+  try:  # links to /tiskova-zprava/<slug>, the headline as their text
+    page = fetch(PPF_NEWS)
+    seen = []
+    for href, text in re.findall(r'<a[^>]+href="(/(?:cs/)?tiskova-zprava/[^"]+)"[^>]*>(.*?)</a>', page, re.S):
+      text = " ".join(html.unescape(re.sub(r"<[^>]+>", " ", text)).split())
+      if len(text) > 15 and href not in (s[0] for s in seen):
+        seen.append((href, text))
+    items += [f"PPF: {t}" for _, t in seen[:4]]
+  except Exception as e:
+    print(f"matrix-cam: ticker: PPF news failed ({e})", file=sys.stderr)
+  return items
+
+
+class Ticker:
+  """News ticker: a band across the bottom, with a label and the clock on the left and a
+  crawl running right to left: the weather in Prague and Brno, then the latest headlines
+  from the CETIN and PPF press release pages. A background thread fetches them (every
+  REFRESH s, cached in ~/.cache/matrix-cam/ticker.json), so the picture never waits for
+  the network, and offline it shows what it had last. Stays on until picked again."""
+
+  REFRESH = 15 * 60
+  SPEED = 0.09  # of the frame width per second
+  CACHE = Path.home() / ".cache/matrix-cam/ticker.json"
+
+  def __init__(self, w, h, fps):
+    self.w, self.h, self.dt = w, h, 1.0 / fps
+    self.on = False
+    self.font = load_font(round(0.042 * h), "Red Hat Display:medium", "Noto Sans", "DejaVu Sans")
+    self.bold = load_font(round(0.042 * h), "Red Hat Display:black", "Noto Sans:bold", "DejaVu Sans:bold")
+    self.items, self.fetched = [], 0.0
+    try:
+      c = json.loads(self.CACHE.read_text(encoding="utf-8"))
+      self.items, self.fetched = c["items"], float(c["time"])
+    except (OSError, ValueError, KeyError):
+      pass
+    self.fetching = False
+    self.strip, self.strip_items, self.x = None, None, 0.0
+
+  @property
+  def active(self):
+    return self.on
+
+  def _fetch(self):
+    try:
+      items = ticker_items()
+      if items:
+        self.items, self.fetched = items, time.time()
+        self.CACHE.parent.mkdir(parents=True, exist_ok=True)
+        self.CACHE.write_text(json.dumps({"time": self.fetched, "items": items}, ensure_ascii=False),
+                              encoding="utf-8")
+    except Exception as e:
+      print(f"matrix-cam: ticker: {e}", file=sys.stderr)
+    finally:
+      self.fetching = False
+
+  def step(self):
+    if self.on and not self.fetching and time.time() - self.fetched > self.REFRESH:
+      self.fetching = True
+      threading.Thread(target=self._fetch, name="ticker", daemon=True).start()
+    if self.on:
+      self.x += self.SPEED * self.w * self.dt
+
+  def _make_strip(self, items):
+    """The whole crawl as one image, a separator after every item, so it can loop."""
+    f = self.font
+    sep = "   •   "  # (◆ is not in the font)
+    text = sep.join(items) + sep
+    width = int(f.getlength(text)) + 2
+    l, t, r, b = f.getbbox("ÁÉgjy")
+    strip = Image.new("RGBA", (width, b - t + 4))
+    d = ImageDraw.Draw(strip)
+    x = 0.0
+    for item in items:
+      d.text((x, 2 - t), item, font=f, fill=(245, 248, 245, 255))
+      x += f.getlength(item)
+      d.text((x, 2 - t), sep, font=f, fill=(40, 255, 90, 255))
+      x += f.getlength(sep)
+    return strip
+
+  def render(self, img):
+    w, h = self.w, self.h
+    items = self.items or ["Načítám zprávy a počasí…"]
+    if items is not self.strip_items:
+      self.strip, self.strip_items = self._make_strip(items), items
+    bh = round(0.07 * h)
+    y0 = int(0.935 * h) - bh  # above the very bottom, where the apps put their own labels
+    band = Image.new("RGBA", (w, bh), (6, 14, 9, 215))
+    d = ImageDraw.Draw(band)
+    # the label and the clock, in a green box on the left
+    label = "ZPRÁVY  " + time.strftime("%H:%M")
+    l, t, r, b = self.bold.getbbox(label)
+    lw = (r - l) + round(0.03 * h)
+    d.rectangle((0, 0, lw, bh), fill=(40, 255, 90, 255))
+    d.text((round(0.015 * h) - l, (bh - (b - t)) / 2 - t), label, font=self.bold, fill=(0, 20, 6, 255))
+    d.rectangle((0, 0, w, 2), fill=(40, 255, 90, 255))
+    # the crawl, looping, only the part between the label and the right edge
+    sw, sh, left = self.strip.width, self.strip.height, lw + 10
+    ty = (bh - sh) // 2
+    x = left - int(self.x) % sw
+    while x < w:
+      a, b = max(0, left - x), min(sw, w - x)
+      if b > a:
+        band.alpha_composite(self.strip.crop((a, 0, b, sh)), (x + a, ty))
+      x += sw
+    img.paste(band, (0, y0), band)
+    return img
+
+
+# ---------------------------------------------------------------- VHS
+class VHS:
+  """VHS look, for the whole picture (effects included): soft, the colour bleeding and
+  slipping sideways off the picture, faded warm colours with lifted blacks, grain, faint
+  scanlines, the jittery tracking band at the bottom and now and then a line tearing
+  across; "▶ PLAY" and the date like an old camcorder. Done at half resolution, which is
+  about what tape had anyway. An on/off mode: Clear all switches it off."""
+
+  def __init__(self, w, h, fps, rng):
+    self.w, self.h, self.dt, self.rng = w, h, 1.0 / fps, rng
+    self.on = False
+    W, H = w // 2, h // 2
+    self.W, self.H = W, H
+    # one colour matrix: a fifth of the colour gone, then faded and warm (blacks lifted to
+    # 18, white rolled off to 225, a touch of red, less blue)
+    k, m = (225 - 18) / 255, []
+    for i, d in enumerate((6, 0, -8)):
+      row = [k * 0.2 * l for l in (0.299, 0.587, 0.114)]
+      row[i] += k * 0.8
+      m += row + [18 + d]
+    self.grade = tuple(m)
+    # grain (a few frames to cycle through) and the scanlines with a soft vignette
+    self.grain = [Image.fromarray(rng.integers(0, 26, (H, W), dtype=np.uint8)).convert("RGB") for _ in range(6)]
+    y, x = np.mgrid[0:H, 0:W].astype(np.float32)
+    nx, ny = (x - W / 2) / (W / 2), (y - H / 2) / (H / 2)
+    screen = (1.0 - 0.18 * (y % 2)) * np.clip(1.0 - 0.22 * (nx ** 2 + ny ** 2), 0, 1)
+    sc = Image.fromarray((screen * 255).astype(np.uint8))
+    self.screen = Image.merge("RGB", (sc, sc, sc))
+    self.font = load_font(round(0.05 * h), "DejaVu Sans Mono:bold", "Noto Sans Mono:bold")
+    self.tear, self.tear_y, self.t = 0, 0, 0.0
+
+  @property
+  def active(self):
+    return self.on
+
+  def render(self, img):
+    rng, W, H = self.rng, self.W, self.H
+    self.t += self.dt
+    small = img.reduce(2)
+    y, cb, cr = small.convert("YCbCr").split()
+    # tape keeps little colour detail: chroma smeared sideways and slipped a bit right
+    cb = ImageChops.offset(cb.resize((W // 5, H), Image.BOX).resize((W, H), Image.BILINEAR), 3, 0)
+    cr = ImageChops.offset(cr.resize((W // 5, H), Image.BOX).resize((W, H), Image.BILINEAR), 3, 0)
+    # (the luma gets soft enough from being scaled back up from half resolution)
+    out = Image.merge("YCbCr", (y, cb, cr)).convert("RGB").convert("RGB", self.grade)
+    out = ImageChops.add(out, self.grain[int(rng.integers(len(self.grain)))], offset=-13)
+    out = ImageChops.multiply(out, self.screen)
+    # the tracking band at the bottom: rows jumping sideways, white specks (only these
+    # rows go through numpy, not the whole frame)
+    band = int(0.045 * H)
+    a = np.asarray(out.crop((0, H - band, W, H))).copy()
+    for r in range(band):
+      a[r] = np.roll(a[r], int(rng.integers(-14, 15)), axis=0)
+    a[rng.random((band, W)) < 0.02] = 235
+    out.paste(Image.fromarray(a), (0, H - band))
+    # now and then a line tearing across for a few frames
+    if self.tear == 0 and rng.random() < self.dt / 5.0:
+      self.tear, self.tear_y = int(rng.integers(3, 7)), int(rng.integers(0, H - band - 8))
+    if self.tear:
+      self.tear -= 1
+      a = np.asarray(out.crop((0, self.tear_y, W, self.tear_y + 6))).copy()
+      for r in range(6):
+        a[r] = np.roll(a[r], int(rng.integers(-30, 31)), axis=0)
+      a[2] = np.clip(a[2].astype(np.int16) + 90, 0, 255).astype(np.uint8)
+      out.paste(Image.fromarray(a), (0, self.tear_y))
+    out = out.resize((self.w, self.h), Image.BILINEAR)
+    # the camcorder's on-screen text, crisp, with a hard shadow
+    d = ImageDraw.Draw(out)
+    for text, (x, yy) in (("▶ PLAY", (0.05, 0.06)), (time.strftime("%d.%m.%Y %H:%M"), (None, 0.88))):
+      tw = self.font.getlength(text)
+      px = 0.95 * self.w - tw if x is None else x * self.w
+      py = yy * self.h
+      d.text((px + 3, py + 3), text, font=self.font, fill=(20, 20, 30))
+      d.text((px, py), text, font=self.font, fill=(240, 240, 245))
+    return out
+
+
+# ---------------------------------------------------------------- meme: deal with it
+SHADES = [  # pixel sunglasses, 30 x 6 cells: # black, o white shine
+  "##############################",
+  "##############################",
+  "  ###o#######    ###o#######  ",
+  "   ###o######    ####o######  ",
+  "    ########      ########    ",
+  "     ######        ######     ",
+]
+
+
+def outlined(d, xy, text, font, fill=(255, 255, 255), stroke=None):
+  """Meme lettering: white with a thick black outline."""
+  d.text(xy, text, font=font, fill=fill, stroke_width=stroke or max(2, font.size // 12), stroke_fill=(0, 0, 0))
+
+
+class Shades:
+  """"Deal with it": pixel sunglasses come down from above the frame, slowly and steadily,
+  right onto your eyes (the face detector runs on every frame meanwhile, so they stay on
+  them), then DEAL WITH IT appears at the bottom; a few seconds later the glasses are
+  whisked off. ~6 s."""
+
+  DROP, HOLD_TO, OFF = 1.6, 5.4, 0.35
+  TEXT = "DEAL WITH IT"
+
+  def __init__(self, w, h, fps):
+    self.w, self.h, self.dt = w, h, 1.0 / fps
+    cells = np.array([[c != " " for c in row] for row in SHADES])
+    shine = np.array([[c == "o" for c in row] for row in SHADES])
+    a = np.zeros(cells.shape + (4,), np.uint8)
+    a[cells] = (12, 12, 14, 255)
+    a[shine] = (255, 255, 255, 255)
+    self.pixels = Image.fromarray(a)
+    self.font = load_font(round(0.1 * h), "DejaVu Sans Mono:bold", "Noto Sans Mono:bold")
+    self.t, self.cache = None, (None, None)
+
+  @property
+  def active(self):
+    return self.t is not None
+
+  def stop(self):
+    self.t = None
+
+  def trigger(self):
+    self.t = 0.0
+
+  def step(self):
+    if self.t is not None:
+      self.t += self.dt
+      if self.t >= self.HOLD_TO + self.OFF:
+        self.t = None
+
+  def render(self, img, head):
+    t, w, h = self.t, self.w, self.h
+    cx, top, fw, fh = head
+    width = int(1.2 * fw)
+    if self.cache[0] != width:  # pixel art: scaled with hard edges, remade only when the face size changes
+      self.cache = (width, self.pixels.resize((width, int(width * len(SHADES) / len(SHADES[0]))), Image.NEAREST))
+    glasses = self.cache[1]
+    eyes = top + 0.92 * fh  # the eye line: a third into the face box
+    y_on = eyes - glasses.height * 0.55
+    if t < self.DROP:  # coming down at an even pace, like the original
+      y = -glasses.height + (y_on + glasses.height) * t / self.DROP
+    elif t < self.HOLD_TO:
+      y = y_on
+    else:  # whisked off upwards
+      y = y_on - (y_on + glasses.height) * (t - self.HOLD_TO) / self.OFF
+    img.paste(glasses, (int(cx - width / 2), int(y)), glasses)
+    if self.DROP + 0.3 <= t < self.HOLD_TO:
+      d = ImageDraw.Draw(img)
+      tw = self.font.getlength(self.TEXT)
+      outlined(d, ((w - tw) / 2, 0.8 * h), self.TEXT, self.font)
+    return img
+
+
+# ---------------------------------------------------------------- meme: on fire
+_DISCS = {}
+
+
+def soft_disc(r):
+  """Soft round mask of radius r px (cached): 255 in the middle fading to 0 at the rim."""
+  r = max(2, int(r))
+  if r not in _DISCS:
+    yy, xx = np.mgrid[-r:r + 1, -r:r + 1]
+    _DISCS[r] = Image.fromarray((np.clip(1.0 - np.hypot(xx, yy) / r, 0, 1) ** 1.2 * 255).astype(np.uint8))
+  return _DISCS[r]
+
+
+def fire_palette():
+  """Heat 0..36 -> RGBA: transparent black, dark red, orange, yellow, white-hot."""
+  stops = [(0, (0, 0, 0)), (8, (120, 10, 0)), (16, (215, 60, 5)), (24, (250, 150, 20)),
+           (31, (255, 220, 90)), (36, (255, 250, 220))]
+  pal = []
+  for i in range(37):
+    for (a, ca), (b, cb) in zip(stops, stops[1:]):
+      if a <= i <= b:
+        u = (i - a) / (b - a)
+        pal.append(tuple(int(x + (y - x) * u) for x, y in zip(ca, cb)) + (int(min(1.0, i / 12) * 255),))
+        break
+  return np.array(pal, np.uint8)
+
+
+class OnFire:
+  """"To je v pohodě.": the room catches fire behind you, a few separate fires that flare up
+  one after another and lick up in uneven tongues, glowing (added as light, with a halo),
+  dark smoke rising off them, embers drifting up (a few in front of you too); the fire's
+  flickering orange light is on you, and you sit there calmly while the subtitle says it
+  is all fine. The flames are the classic cellular fire (heat rising and cooling on a
+  small grid), fed only where the fires are. ~8 s."""
+
+  GW, GH = 192, 108
+  BURN, OUT = 6.6, 1.6  # s of fuel, then it dies down
+  TEXT = "To je v pohodě."
+
+  def __init__(self, w, h, fps, rng):
+    self.w, self.h, self.dt, self.rng = w, h, 1.0 / fps, rng
+    self.pal = fire_palette()
+    self.font = load_font(round(0.07 * h), "Red Hat Display:bold", "Noto Sans:bold", "DejaVu Sans:bold")
+    self.glow_lut = [int(v * 0.7) for v in range(256)] * 3
+    self.stop()
+
+  @property
+  def active(self):
+    return self.t is not None
+
+  def stop(self):
+    self.t = None
+    self.heat = np.zeros((self.GH, self.GW), np.int16)
+    self.smoke = []   # [x, y, r, age, life]
+    self.embers = np.zeros((0, 6), np.float32)  # x, y, vx, vy, age, life
+
+  def trigger(self):
+    rng = self.rng
+    self.stop()
+    self.t = 0.0
+    # the fires: both sides and behind you, flaring up one after another
+    xs = np.array([0.07, 0.24, 0.5, 0.76, 0.93]) + rng.normal(0, 0.03, 5)
+    self.fires = np.stack([xs, rng.uniform(0.06, 0.11, 5), rng.uniform(0.75, 1.0, 5),
+                           rng.permutation(5) * 0.25, rng.uniform(0, 2 * np.pi, 5)], 1)  # x, width, strength, start, phase
+
+  def _fuel(self):
+    """Fuel along the bottom row: a bump per fire that has started, each flickering."""
+    t, W = self.t, self.GW
+    level = 1.0 if t < self.BURN else max(0.0, 1.0 - (t - self.BURN) / self.OUT)
+    x = np.linspace(0, 1, W)
+    fuel = np.zeros(W)
+    for fx, fw, st, t0, ph in self.fires.tolist():
+      grow = min(1.0, max(0.0, (t - t0) / 0.8))
+      flick = 0.8 + 0.2 * np.sin(t * 7 + ph) * np.sin(t * 3.1 + 2 * ph)
+      fuel = np.maximum(fuel, st * grow * flick * np.exp(-((x - fx) / fw) ** 2))
+    return 36 * level * fuel
+
+  def step(self):
+    if self.t is None:
+      return
+    dt, rng, H, W, w, h = self.dt, self.rng, self.GH, self.GW, self.w, self.h
+    self.t += dt
+    self.heat[-1] = (self._fuel() * rng.uniform(0.75, 1.0, W)).astype(np.int16)
+    # every cell takes the heat from the one below (a little to the side: flicker),
+    # cooling ~0.45 a row on the way up: the tallest tongues reach past the middle
+    cols = np.clip(np.arange(W)[None, :] + rng.integers(-1, 2, (H - 1, W)), 0, W - 1)
+    below = self.heat[1:][np.arange(H - 1)[:, None], cols]
+    cool = (rng.random((H - 1, W)) < 0.4).astype(np.int16) + (rng.random((H - 1, W)) < 0.05)
+    self.heat[:-1] = np.maximum(0, below - cool)
+    # where the flames are tallest over each fire, smoke and embers leave
+    burning = self.t < self.BURN + 0.5
+    for fx, fw, st, t0, ph in self.fires.tolist():
+      if self.t < t0 + 0.4:
+        continue
+      col = self.heat[:, int(np.clip(fx, 0, 0.999) * W)]
+      hot = np.flatnonzero(col > 6)
+      top_y = (hot[0] / H * h) if len(hot) else h
+      if burning and rng.random() < 6 * dt:
+        self.smoke.append([fx * w + rng.normal(0, fw * w * 0.3), top_y, 0.03 * h, 0.0, rng.uniform(2.5, 3.5)])
+      if burning:
+        n = rng.poisson(12 * dt * st)
+        if n:
+          new = np.stack([fx * w + rng.normal(0, fw * w * 0.4, n), np.full(n, top_y + 0.05 * h),
+                          rng.normal(0, 0.03 * h, n), -rng.uniform(0.12, 0.3, n) * h,
+                          np.zeros(n), rng.uniform(1.0, 2.2, n)], 1).astype(np.float32)
+          self.embers = np.concatenate([self.embers, new])
+    for p in self.smoke:  # puffs rise, swell and thin out
+      p[1] -= 0.1 * h * dt
+      p[0] += np.sin(p[3] * 1.3 + p[0]) * 0.01 * h * dt
+      p[2] += 0.035 * h * dt
+      p[3] += dt
+    self.smoke = [p for p in self.smoke if p[3] < p[4] and p[1] + p[2] > 0]
+    if len(self.embers):
+      e = self.embers
+      e[:, 2] += rng.normal(0, 0.15 * h * dt, len(e))  # wandering in the hot air
+      e[:, 0] += e[:, 2] * dt
+      e[:, 1] += e[:, 3] * dt
+      e[:, 4] += dt
+      self.embers = e[(e[:, 4] < e[:, 5]) & (e[:, 1] > 0)]
+    if self.t >= self.BURN + self.OUT and not self.heat.any() and not self.smoke and not len(self.embers):
+      self.t = None
+
+  def _level(self):
+    t = self.t
+    return min(1.0, t / 1.2) if t < self.BURN else max(0.0, 1.0 - (t - self.BURN) / self.OUT)
+
+  def _embers(self, img, which):
+    d = ImageDraw.Draw(img)
+    rng = self.rng
+    for x, y, _vx, _vy, age, life in self.embers[which].tolist():
+      k = (1 - age / life) * rng.uniform(0.6, 1.0)
+      r = 1.2 + 1.8 * k
+      d.ellipse((x - r, y - r, x + r, y + r), fill=(255, int(150 + 90 * k), int(40 + 60 * k)))
+
+  def behind(self, bg):
+    """Smoke, flames and most embers on the background (behind the person); a new image."""
+    w, h = self.w, self.h
+    # the room sinks into a warm dusk, so that the fire is the light in it (on a light
+    # wall, light added on top would just wash out to white)
+    f = 1.0 - 0.55 * self._level()
+    bg = bg.point(sum(([min(255, int(v * f * c)) for v in range(256)] for c in (1.05, 0.93, 0.8)), []))
+    # smoke: soft dark puffs, accumulated at quarter resolution
+    if self.smoke:
+      q = 4
+      alpha = Image.new("L", (w // q, h // q), 0)
+      for x, y, r, age, life in self.smoke:
+        rq = max(2, int(r / q))
+        a = int(170 * (1 - age / life) * min(1.0, age / 0.4))
+        alpha.paste(a, (int(x / q) - rq, int(y / q) - rq), soft_disc(rq))
+      alpha = alpha.resize((w, h), Image.BILINEAR)
+      bg = Image.composite(Image.new("RGB", (w, h), (24, 21, 20)), bg, alpha)
+    # flames: light, added with a glow around them (only the rows that burn)
+    rows = np.flatnonzero(self.heat.max(axis=1) > 2)
+    if len(rows):
+      r0 = int(rows[0])
+      small = Image.fromarray(self.pal[np.clip(self.heat[r0:], 0, 36)], "RGBA").filter(ImageFilter.GaussianBlur(1.0))
+      a = small.getchannel("A")
+      lit = ImageChops.multiply(small.convert("RGB"), Image.merge("RGB", (a, a, a)))  # premultiplied: light
+      lit = ImageChops.add(lit, lit.filter(ImageFilter.GaussianBlur(5)).point(self.glow_lut))
+      y0 = int(r0 * h / self.GH)
+      region = (0, y0, w, h)
+      bg.paste(ImageChops.screen(bg.crop(region), lit.resize((w, h - y0), Image.BILINEAR)), region[:2])
+    if len(self.embers):
+      self._embers(bg, slice(len(self.embers) // 3, None))
+    return bg
+
+  def in_front(self, img):
+    """The flickering firelight on the person, a few embers in front, the subtitle."""
+    k, rng, w, h = self._level(), self.rng, self.w, self.h
+    glow = k * rng.uniform(0.12, 0.22)
+    lut = []
+    for c in (255 * glow, 120 * glow, 30 * glow):  # screen-blended orange
+      lut += [int(v + c - v * c / 255) for v in range(256)]
+    img = img.point(lut)
+    if len(self.embers):
+      self._embers(img, slice(0, len(self.embers) // 3))
+    if 1.0 <= self.t < self.BURN + 0.6:
+      d = ImageDraw.Draw(img)
+      tw = self.font.getlength(self.TEXT)
+      outlined(d, ((w - tw) / 2, 0.86 * h), self.TEXT, self.font)
+    return img
+
+
+# ---------------------------------------------------------------- meme: caption
+class Caption:
+  """A meme caption: big white letters with a thick black outline, a line at the top and,
+  a beat later, the punch line at the bottom. MATRIX_CAM_MEME="TOP|BOTTOM" (in
+  ~/.config/matrix-cam/env) changes the text. ~6 s."""
+
+  DEFAULT = "TENHLE MEETING|MOHL BÝT E-MAIL"
+  BEAT, HOLD_TO, OUT = 0.9, 6.0, 0.4
+
+  def __init__(self, w, h, fps):
+    self.w, self.h, self.dt = w, h, 1.0 / fps
+    top, _, bottom = (os.environ.get("MATRIX_CAM_MEME", "").strip() or self.DEFAULT).partition("|")
+    self.lines = [(self._fit(top.strip().upper()), 0.04), (self._fit(bottom.strip().upper()), 0.83)]
+    self.t = None
+
+  def _fit(self, text):
+    """The biggest condensed bold font that fits the text across the frame."""
+    size = round(0.13 * self.h)
+    while size > 12:
+      f = load_font(size, "DejaVu Sans Condensed:bold", "DejaVu Sans:bold")
+      if f.getlength(text) <= 0.92 * self.w:
+        return text, f
+      size = int(size * 0.92)
+    return text, load_font(size, "DejaVu Sans Condensed:bold", "DejaVu Sans:bold")
+
+  @property
+  def active(self):
+    return self.t is not None
+
+  def stop(self):
+    self.t = None
+
+  def trigger(self):
+    self.t = 0.0
+
+  def step(self):
+    if self.t is not None:
+      self.t += self.dt
+      if self.t >= self.HOLD_TO + self.OUT:
+        self.t = None
+
+  def render(self, img):
+    d = ImageDraw.Draw(img)
+    for i, ((text, font), y) in enumerate(self.lines):
+      start = i * self.BEAT
+      if not text or self.t < start or self.t >= self.HOLD_TO:
+        continue
+      tw = font.getlength(text)
+      outlined(d, ((self.w - tw) / 2, y * self.h), text, font)
+    return img
+
+
 # ---------------------------------------------------------------- I/O
 def source_cmd(src, w, h, fps, mirror):
   base = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin"]
@@ -1985,15 +2797,23 @@ def main():
   ship = ShipComputer(w, h, args.fps, np.random.default_rng(args.seed))
   track = FaceTrack(w, h)
   confetti = Confetti(w, h, args.fps, np.random.default_rng(args.seed))
-  spot = Spotlight(w, h, args.fps, np.random.default_rng(args.seed))
   halo = Hallelujah(w, h, args.fps, np.random.default_rng(args.seed))
   mind = MindBlown(w, h, args.fps, np.random.default_rng(args.seed), shake)
   privacy = Privacy(args.fps)
+  winter = Winter(w, h, args.fps, np.random.default_rng(args.seed))
+  nametag = NameTag(w, h, args.fps, np.random.default_rng(args.seed))
+  clones = Clones(w, h, args.fps, np.random.default_rng(args.seed), st, ren)
+  witness = Witness(w, h)
+  ticker = Ticker(w, h, args.fps)
+  vhs = VHS(w, h, args.fps, np.random.default_rng(args.seed))
+  shades = Shades(w, h, args.fps)
+  onfire = OnFire(w, h, args.fps, np.random.default_rng(args.seed))
+  caption = Caption(w, h, args.fps)
   person = None  # the latest person mask, for commands that need the head
   blur_radius = args.blur if args.blur > 0 else 12.0
   # the rain starts off (the menu turns it on), except in --demo, which shows everything
   modes = {"rain": args.demo, "blur": seg is not None and args.blur > 0, "brb": False, "ship": False,
-           "privacy": False}
+           "privacy": False, "winter": False, "witness": False, "ticker": False, "vhs": False}
   hidden = (() if seg else ("blur",)) + (() if facedet else ("ship",))
 
   def run(cmd):
@@ -2018,12 +2838,20 @@ def main():
         dejavu.trigger()
     elif cmd == "confetti":
       confetti.trigger()
-    elif cmd == "tada":
-      spot.trigger()
     elif cmd == "halo":
       halo.trigger(track.head(person))
     elif cmd == "mind":
       mind.trigger(track.head(person))
+    elif cmd == "nametag":
+      nametag.trigger()
+    elif cmd == "clones":
+      clones.trigger()
+    elif cmd == "shades":
+      shades.trigger()
+    elif cmd == "onfire":
+      onfire.trigger()
+    elif cmd == "caption":
+      caption.trigger()
     elif cmd == "clear":
       clear_rain(st)
       code.stop()
@@ -2035,9 +2863,14 @@ def main():
       away.stop()  # at once, no fade or collapse: it is the panic key
       ship.stop()
       confetti.stop()
-      spot.stop()
       halo.stop()
       mind.stop()
+      winter.stop()  # the snow and the hat gone at once
+      nametag.stop()
+      clones.stop()
+      shades.stop()
+      onfire.stop()
+      caption.stop()
       on = [i for i in modes if KIND[i] == "mode" and modes[i]]  # filters stay as they are
       modes.update(dict.fromkeys(on, False))
       return bool(on)
@@ -2085,7 +2918,8 @@ def main():
       img = person = bg = face = None
       # every frame for the ship computer, every third for the effects around the head
       nread[0] += 1
-      want_face = facedet is not None and (modes["ship"] or ship.active or nread[0] % 3 == 0)
+      want_face = facedet is not None and (modes["ship"] or ship.active or modes["witness"]
+                                           or shades.active or nread[0] % 3 == 0)
       if seg or want_face:
         img = Image.frombytes("RGB", (w, h), buf)
       if seg:
@@ -2132,18 +2966,30 @@ def main():
       ship.step(face)
       track.update(face)
       confetti.step()
-      spot.step()
       halo.step()
       mind.step()
       privacy.on = modes["privacy"]
       privacy.step()
+      winter.on = modes["winter"]
+      winter.step()
+      nametag.step()
+      clones.step()
+      witness.on = modes["witness"]
+      ticker.on = modes["ticker"]
+      ticker.step()
+      vhs.on = modes["vhs"]
+      shades.step()
+      onfire.step()
+      caption.step()
       fx = tint > 0.01 or st.inten.max() >= 0.004
       if code.state == "on":  # the whole picture is code: skip the rain work
         fx = False
       # something to draw behind the person (needs the mask, and a background to draw on)
-      behind = person is not None and (fw.active or wfw.active or halo.active or (fx and args.rain_behind))
+      behind = person is not None and (fw.active or wfw.active or halo.active or winter.active
+                                       or clones.active or onfire.active or (fx and args.rain_behind))
       if fx or bg is not None or behind or any(e.active for e in (
-          code, fw, wfw, stamp, shake, away, ship, confetti, spot, halo, mind, privacy)):
+          code, fw, wfw, stamp, shake, away, ship, confetti, halo, mind, privacy, winter,
+          nametag, clones, witness, ticker, vhs, shades, onfire, caption)):
         if img is None:
           img = Image.frombytes("RGB", (w, h), buf)
         raw = img  # the camera as it is, for the ship computer
@@ -2162,24 +3008,44 @@ def main():
             bg = wfw.night(bg)
           if halo.active:
             bg = halo.rays(bg, track.head(person))
+          if winter.active:
+            bg = winter.snow_behind(bg)
+          if clones.active:
+            bg = clones.render(bg, raw, person)
+          if onfire.active:
+            bg = onfire.behind(bg)
           img = Image.composite(img, bg, person)
         else:  # no person mask: over everything, and dim the person less
           if fw.active:
             img = fw.render(img, dim=0.5)
           if wfw.active:
             img = wfw.night(img, dim=0.5)
+          if onfire.active:
+            img = onfire.behind(img)
         if ship.active:  # the head alone on the old screen, instead of the picture
           img = ship.render(img, raw, person)
-        if spot.active:
-          img = spot.render(img, track.head(person))
+        if witness.active:
+          img = witness.render(img, track.head(person))
         if wfw.active:  # the word in front of the person
           img = wfw.light(img)
         if halo.active:
           img = halo.halo(img, track.head(person))
+        if winter.active:
+          img = winter.front_and_hat(img, track.head(person))
+        if onfire.active:
+          img = onfire.in_front(img)
+        if shades.active:
+          img = shades.render(img, track.head(person))
         if mind.active:
           img = mind.render(img)
         if confetti.active:
           img = confetti.render(img)
+        if nametag.active:
+          img = nametag.render(img)
+        if ticker.active:
+          img = ticker.render(img)
+        if caption.active:
+          img = caption.render(img)
         if code.active:
           code.sample(img, person)
         if fx and not (seg and args.rain_behind):
@@ -2188,6 +3054,8 @@ def main():
           img = code.render(img)
         if away.active:
           img = away.render(img)
+        if vhs.active:  # the look of everything above
+          img = vhs.render(img)
         if privacy.active:  # last of the picture: hides everything above, ship computer included
           img = privacy.render(img)
         if stamp.active:  # on top of everything, it is a stamp on the picture
