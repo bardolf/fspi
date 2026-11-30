@@ -20,6 +20,7 @@ Runtime control, through files in $XDG_RUNTIME_DIR (what `matrix-cam menu|fx|cle
 """
 import argparse
 import collections
+import fcntl
 import html
 import json
 import os
@@ -29,6 +30,7 @@ import re
 import signal
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import threading
@@ -2631,10 +2633,38 @@ def sink_cmd(out, w, h, fps):
   return base + ["-pix_fmt", "yuv420p", out]
 
 
+VIDIOC_ENUM_FMT = 0xC0405602  # _IOWR('V', 2, struct v4l2_fmtdesc), 64 bytes
+
+
+def does_mjpeg(dev):
+  """Whether the V4L2 device offers MJPEG capture (asking does not take the camera)."""
+  try:
+    fd = os.open(dev, os.O_RDWR | os.O_NONBLOCK)
+  except OSError:
+    return False
+  try:
+    for i in range(64):
+      fmt = bytearray(struct.pack("=II", i, 1) + bytes(56))  # index, V4L2_BUF_TYPE_VIDEO_CAPTURE
+      try:
+        fcntl.ioctl(fd, VIDIOC_ENUM_FMT, fmt)
+      except OSError:
+        return False
+      if fmt[44:48] == b"MJPG":  # pixelformat, after index/type/flags/description[32]
+        return True
+    return False
+  finally:
+    os.close(fd)
+
+
 def find_camera():
-  # by-id links exist only for real (USB) cameras, never for v4l2loopback devices
-  ids = sorted(Path("/dev/v4l/by-id").glob("*-video-index0"))
-  return str(ids[0]) if ids else "/dev/video0"
+  # by-path links exist only for real (USB) cameras, never for v4l2loopback devices. Not by-id:
+  # a built-in camera is often an RGB and an IR interface with the same serial, their by-id
+  # links collide and the IR one (GREY only) can win. Take the first that does MJPEG.
+  cams = list(dict.fromkeys(p.resolve() for p in sorted(Path("/dev/v4l/by-path").glob("*-video-index0"))))
+  for cam in cams:
+    if does_mjpeg(cam):
+      return str(cam)
+  return str(cams[0]) if cams else "/dev/video0"
 
 
 def sd_notify(msg):
