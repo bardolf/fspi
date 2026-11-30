@@ -3223,25 +3223,32 @@ def main():
         print(f"matrix-cam: cannot update {menu} ({e})", file=sys.stderr)
 
   n = 0
-  blank = False  # the device shows black: nobody watching, the camera off
+  idle = False  # nobody watching: the camera off, the device black
+  black, last_out = bytes(w * h * 3), 0.0
   spent, worst, t_report = 0.0, 0.0, time.monotonic()
   try:
     while True:
+      watched = wanted()
       try:
-        item = frames.get(timeout=0.25)
-      except queue.Empty:  # the camera is off or (re)starting
+        item = frames.get(timeout=1 / args.fps if watched else 0.5)
+      except queue.Empty:  # no camera frame: off, (re)starting or lost
         apply_commands()  # the menu works meanwhile too
-        if not blank and not wanted():
+        if not watched and not idle:
           live.set(None)  # no webcam stream for nobody; the next frame brings it back
           dejavu.stop()  # nothing from this call replayed in the next one
-          # what the next app sees for the moment the camera takes to start, not an old picture
-          sink.stdin.write(bytes(w * h * 3))
+          idle = True
+        # Without camera frames the device gets black ones: twice a second while nobody
+        # watches, at the full rate while an app waits for the camera. A reader's first
+        # frame is then never an old picture, and the timestamps run on without a gap —
+        # ffplay and browsers pace by them, and a gap of minutes stalls them for minutes.
+        if idle or (n and time.monotonic() - last_out >= 0.5):
+          sink.stdin.write(black)
           sink.stdin.flush()
-          blank = True
+          last_out = time.monotonic()
         continue
       if item is None:
         break
-      blank = False
+      idle = False
       buf, img, person, bg, face = item
       n += 1
       t0 = time.perf_counter()
@@ -3370,6 +3377,7 @@ def main():
       spent += dt
       worst = max(worst, dt)
       sink.stdin.write(out_bytes)
+      last_out = time.monotonic()
       if n == 1:
         sd_notify("READY=1")
       if args.stats and time.monotonic() - t_report >= 5:
