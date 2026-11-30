@@ -1,28 +1,29 @@
 #!/usr/bin/env python3
-"""matrix-cam: webcam with an occasional Matrix "digital rain" overlay, as a virtual camera.
+"""matrix-cam: webcam with Matrix "digital rain" and on-demand effects, as a virtual camera.
 
-  ffmpeg (camera, MJPEG decode) --rgb24--> numpy/PIL effect --rgb24--> ffmpeg --> v4l2loopback
+  ffmpeg (camera, MJPEG decode) --rgb24--> numpy/PIL effects --rgb24--> ffmpeg --> v4l2loopback
 
 Deployed by optional/matrix-cam/setup.sh, which loads v4l2loopback as a "Matrix Cam"
 device. Normally started with `matrix-cam on` (the on-demand user unit matrix-cam.service,
 Type=notify, READY after the first frame reaches the loopback), but running this script
-directly in a terminal works too. Either way it writes its PID to
-$XDG_RUNTIME_DIR/matrix-cam.pid, which is how `matrix-cam burst|effect` (sway keys) find it.
+directly in a terminal works too.
 
 Try it without the loopback device:  matrix-cam.py -o preview --demo
 Background blur needs onnxruntime and the selfie segmentation model that setup.sh
 downloads to ~/.local/share/matrix-cam/ (without them the camera runs unblurred).
 
-Runtime control (what `matrix-cam burst|effect|code` send):
-  kill -USR1 <pid>   trigger a downpour (burst of rain + green tint)
-  kill -USR2 <pid>   toggle the effect on/off (camera keeps streaming)
-  kill -RTMIN <pid>  code vision: the whole picture as flowing code for a few seconds
+Runtime control, through files in $XDG_RUNTIME_DIR (what `matrix-cam menu|fx|clear` use):
+  matrix-cam.pid   PID of the running filter
+  matrix-cam.cmd   FIFO; every line written to it is an effect id from MENU below,
+                   e.g.  echo downpour > $XDG_RUNTIME_DIR/matrix-cam.cmd
+  matrix-cam.menu  MENU as TSV, with which modes are on, for the rofi menu
 """
 import argparse
 import os
 import queue
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import threading
@@ -41,6 +42,40 @@ DEFAULT_MODEL = Path.home() / ".local/share/matrix-cam/selfie_segmentation_lands
 
 KATAKANA = [chr(c) for c in range(0xFF66, 0xFF9E)]  # half-width katakana, mirrored like in the film
 EXTRA = list('0123456789Z:."=*+-<>|')
+
+# Everything the menu (`matrix-cam menu`, $mod+Shift+m) offers. The running filter
+# publishes it to $XDG_RUNTIME_DIR/matrix-cam.menu, so the menu always shows what the
+# filter that is actually running can do. id = the command on the FIFO. The order here
+# does not matter: the menu puts "clear" first, the last pick second, the effects by
+# label, and the filters last in a section of their own.
+#   key:  the digit that runs it straight from the menu (and `matrix-cam fx <key>`). Fixed
+#         per entry rather than by position, which shifts with the last pick, so the
+#         fingers can learn them: a new entry takes the next free digit, 0 is "clear".
+#   kind: "once"   an effect that ends by itself
+#         "mode"   an effect that stays on until picked again (the menu shows on/off)
+#         "filter" like a mode, but part of the base picture rather than an effect:
+#                  "clear" leaves it alone (a panic must not unblur the room)
+#         "action" just acts
+#   keywords: invisible search terms for rofi; rofi matches without diacritics, so
+#         typing "lijak" finds "liják"
+MENU = (
+  # id          key  kind      emoji   label              keywords
+  ("clear",     "0", "action", "🧹",  "Clear all",       "vše pryč vypnout čisto stop panika"),
+  ("rain",      "1", "mode",   "🌧️", "Digital rain",    "déšť matrix znaky"),
+  ("downpour",  "2", "once",   "⛈️", "Downpour",        "liják průtrž burst"),
+  ("code",      "3", "once",   "👁️", "Code vision",     "kód neo vidění"),
+  ("fireworks", "4", "once",   "🎆",  "Fireworks",       "ohňostroj oslava nadšení hurá juchů party"),
+  ("blur",      "5", "filter", "🌫️", "Background blur", "rozmazání pozadí rozostření"),
+  ("approved",  "6", "once",   "✅",  "Stamp: SCHVÁLENO", "razítko schváleno souhlas ano ok approved lgtm"),
+  ("rejected",  "7", "once",   "❌",  "Stamp: ZAMÍTNUTO", "razítko zamítnuto nesouhlas ne nope rejected"),
+)
+KIND = {i: kind for i, _key, kind, *_ in MENU}
+
+# Rubber stamps: menu id -> text, ink colour
+STAMPS = {
+  "approved": ("SCHVÁLENO", (20, 185, 70)),
+  "rejected": ("ZAMÍTNUTO", (230, 25, 40)),
+}
 
 
 # ---------------------------------------------------------------- glyph atlas
@@ -182,7 +217,9 @@ class RowSweep:
     return True
 
 
-def advance(st, args, demo_frame):
+def advance(st, args, demo_frame, ambient):
+  """One frame of rain. With ambient off (the "rain" mode) nothing new starts by itself,
+  what is falling finishes, and a downpour asked for from the menu still comes."""
   dt = 1.0 / st.fps
   rng = st.rng
   st.inten.fill(0.0)
@@ -192,19 +229,20 @@ def advance(st, args, demo_frame):
     st.effects.append(RowSweep(st))
   if demo_frame == int(2.5 * st.fps):
     trigger_burst(st)
-  if rng.random() < args.bursts / 60.0 * dt:
+  if ambient and rng.random() < args.bursts / 60.0 * dt:
     trigger_burst(st)
 
-  rain_rate = args.rain
+  rain_rate = args.rain if ambient else 0.0
   if st.burst_left > 0:
     rain_rate += st.cols * 0.3
     st.burst_left -= dt
   for _ in range(rng.poisson(rain_rate * dt)):
     st.effects.append(Drop(st, fast=st.burst_left > 0))
-  for _ in range(rng.poisson(args.glyphs * dt)):
-    st.effects.append(Flicker(st))
-  if rng.random() < args.rows / 60.0 * dt:
-    st.effects.append(RowSweep(st))
+  if ambient:
+    for _ in range(rng.poisson(args.glyphs * dt)):
+      st.effects.append(Flicker(st))
+    if rng.random() < args.rows / 60.0 * dt:
+      st.effects.append(RowSweep(st))
 
   st.effects = [e for e in st.effects if e.step(st)]
 
@@ -212,7 +250,7 @@ def advance(st, args, demo_frame):
   n = int(st.rows * st.cols * 0.004) + 1
   st.glyph[rng.integers(st.rows, size=n), rng.integers(st.cols, size=n)] = rng.integers(st.ng, size=n)
 
-  tint = args.tint
+  tint = args.tint if ambient else 0.0
   if st.tint_t is not None:
     st.tint_t += dt
     dur = 4.5
@@ -226,6 +264,13 @@ def advance(st, args, demo_frame):
 def trigger_burst(st):
   st.burst_left = 3.0
   st.tint_t = 0.0
+
+
+def clear_rain(st):
+  """Everything falling or glowing gone at once (the "clear" panic)."""
+  st.effects.clear()
+  st.burst_left = 0.0
+  st.tint_t = None
 
 
 # ---------------------------------------------------------------- compositing
@@ -402,6 +447,9 @@ class CodeVision:
       self._start_wipe("in")
     self.timer = 0  # pressing again while it is on extends it
 
+  def stop(self):
+    self.state = "off"  # at once, no wipe out
+
   def step(self):
     if self.state == "off":
       return
@@ -471,6 +519,364 @@ class CodeVision:
     return Image.composite(canvas, video, full)
 
 
+# ---------------------------------------------------------------- fireworks
+# Saturated, no white: overexposed light keeps its hue (see render), so they stay vivid.
+FW_COLORS = np.array([
+  (255, 25, 35), (255, 110, 0), (255, 215, 0), (30, 255, 60), (0, 225, 255),
+  (40, 80, 255), (165, 40, 255), (255, 30, 190),
+], np.float32) / 255.0
+FW_GOLD = np.array((255, 170, 40), np.float32) / 255.0
+
+
+class Fireworks:
+  """A salvo of fireworks behind the person: rockets climb from the bottom edge and burst
+  into coloured stars that fall, fade and crackle, leaving short light trails. The
+  background dims like at nightfall, so the bursts show up even in front of a bright
+  wall, and each burst briefly lights it up in its colour. About 7 s; picking it again
+  while it runs adds another salvo.
+
+  Simulated in full-resolution pixels, drawn at half resolution into a light buffer that
+  decays every frame (the trails), then upscaled and added onto the picture.
+  Big, slowish bursts on purpose: the others see the camera as a small, compressed tile.
+  """
+
+  DECAY = 0.86   # light buffer kept per frame: trail length
+  GAIN = 1.3     # light one star adds per frame
+  DIM = 0.78     # how much the background darkens at full show: dark sky, vivid colours
+  GLOW = 0.9     # bloom strength
+
+  def __init__(self, w, h, fps, rng):
+    self.w, self.h, self.fps, self.rng = w, h, fps, rng
+    self.bw, self.bh = w // 2, h // 2
+    self.buf = np.zeros((self.bh, self.bw, 3), np.float32)
+    self.launches = []   # seconds until each queued rocket goes up
+    self.rockets = []    # [x, y, x0, y0, x1, y1, t, duration, color index]
+    self.pos = np.zeros((0, 2), np.float32)
+    self.vel = np.zeros((0, 2), np.float32)
+    self.col = np.zeros((0, 3), np.float32)
+    self.age = np.zeros(0, np.float32)
+    self.life = np.zeros(0, np.float32)
+    self.drag = np.zeros(0, np.float32)
+    self.flash = np.zeros(3, np.float32)
+    self.env = 0.0       # night envelope 0..1
+    self.afterglow = 0   # frames the buffer still fades after the last star died
+    self.glow_lut = [min(255, int(v * self.GLOW)) for v in range(256)] * 3
+
+  @property
+  def active(self):
+    return bool(self.launches or self.rockets or len(self.age) or self.afterglow or self.env > 0.005)
+
+  def trigger(self):
+    rng = self.rng
+    # 7-9 rockets over ~2.8 s, the last three close together as a finale
+    times = np.sort(rng.uniform(0.0, 2.2, size=int(rng.integers(4, 7))))
+    finale = 2.5 + rng.uniform(0, 0.3)
+    self.launches += list(times) + [finale + rng.uniform(0, 0.25) for _ in range(3)]
+
+  def stop(self):
+    self.__init__(self.w, self.h, self.fps, self.rng)
+
+  def _launch(self):
+    rng, w, h = self.rng, self.w, self.h
+    # bursts land left and right of the head and above it, inside the middle of the
+    # frame (Teams crops the tile edges); the person hides whatever bursts behind them
+    side = rng.choice((-1, 1))
+    x1 = w * (0.5 + side * rng.uniform(0.12, 0.33)) if rng.random() < 0.75 else w * rng.uniform(0.38, 0.62)
+    y1 = h * rng.uniform(0.24, 0.42)
+    x0 = x1 + rng.uniform(-0.05, 0.05) * w
+    self.rockets.append([x0, float(h), x0, float(h), x1, y1, 0.0, rng.uniform(0.75, 1.05),
+                         int(rng.integers(len(FW_COLORS)))])
+
+  def _burst(self, x, y, ci):
+    rng, h = self.rng, self.h
+    shape = rng.choice(("peony", "peony", "peony", "ring", "ring", "rainbow", "rainbow", "willow"))
+    n = int(rng.integers(150, 210))
+    ang = rng.uniform(0, 2 * np.pi, n)
+    if shape == "ring":  # one speed, a tilted circle
+      r = np.full(n, 1.0) * rng.uniform(0.95, 1.05, n)
+      squash = rng.uniform(0.45, 1.0)
+      d = np.stack([np.cos(ang), np.sin(ang) * squash], 1)
+    else:  # a sphere of stars seen from the side: denser towards the rim
+      r = np.sqrt(1.0 - rng.uniform(0, 1, n) ** 2)
+      d = np.stack([np.cos(ang), np.sin(ang)], 1)
+    radius = h * (0.18 if shape == "willow" else rng.uniform(0.21, 0.27))
+    drag = 3.0 if shape == "willow" else 1.9
+    vel = d * (r * radius * drag)[:, None]  # with drag k, a star travels v0 / k
+    if shape == "willow":
+      col = np.tile(FW_GOLD, (n, 1))
+      life = rng.uniform(2.0, 2.6, n)
+    elif shape == "rainbow":  # every star its own colour
+      col = FW_COLORS[rng.integers(len(FW_COLORS), size=n)]
+      life = rng.uniform(1.4, 2.0, n)
+    else:
+      col = np.tile(FW_COLORS[ci], (n, 1))
+      if rng.random() < 0.5:  # two-tone
+        col[rng.random(n) < 0.5] = FW_COLORS[(ci + int(rng.integers(1, len(FW_COLORS)))) % len(FW_COLORS)]
+      life = rng.uniform(1.4, 2.0, n)
+    self.pos = np.concatenate([self.pos, np.tile((x, y), (n, 1)).astype(np.float32)])
+    self.vel = np.concatenate([self.vel, vel.astype(np.float32)])
+    self.col = np.concatenate([self.col, col])
+    self.age = np.concatenate([self.age, np.zeros(n, np.float32)])
+    self.life = np.concatenate([self.life, life.astype(np.float32)])
+    self.drag = np.concatenate([self.drag, np.full(n, drag, np.float32)])
+    self.flash = np.maximum(self.flash, col.mean(0) * 0.12)
+
+  def _splat(self, x, y, rgb):
+    """Adds light at full-res points (x, y) to the half-res buffer, bilinearly."""
+    x, y = x * 0.5, y * 0.5
+    x0, y0 = np.floor(x).astype(np.intp), np.floor(y).astype(np.intp)
+    fx, fy = (x - x0)[:, None], (y - y0)[:, None]
+    for dx, dy, wgt in ((0, 0, (1 - fx) * (1 - fy)), (1, 0, fx * (1 - fy)),
+                        (0, 1, (1 - fx) * fy), (1, 1, fx * fy)):
+      xi, yi = x0 + dx, y0 + dy
+      ok = (xi >= 0) & (xi < self.bw) & (yi >= 0) & (yi < self.bh)
+      np.add.at(self.buf, (yi[ok], xi[ok]), rgb[ok] * wgt[ok])
+
+  def step(self):
+    if not self.active:
+      return
+    dt, rng, h = 1.0 / self.fps, self.rng, self.h
+    self.buf *= self.DECAY
+    self.flash *= 0.72
+
+    self.launches = [t - dt for t in self.launches]
+    for _ in range(sum(t <= 0 for t in self.launches)):
+      self._launch()
+    self.launches = [t for t in self.launches if t > 0]
+
+    # rockets: decelerating climb, a bright head drawn in sub-steps (a streak) and a
+    # few dim gold sparks left behind
+    left = []
+    for rk in self.rockets:
+      px, py = rk[0], rk[1]
+      rk[6] += dt
+      u = min(1.0, rk[6] / rk[7])
+      e = 1 - (1 - u) ** 2
+      rk[0], rk[1] = rk[2] + (rk[4] - rk[2]) * e, rk[3] + (rk[5] - rk[3]) * e
+      s = np.linspace(0.25, 1.0, 4)
+      self._splat(px + (rk[0] - px) * s, py + (rk[1] - py) * s, np.tile(FW_GOLD * 0.5, (4, 1)))
+      k = 2
+      self._splat(rk[0] + rng.normal(0, 2, k), rk[1] + rng.uniform(4, 14, k),
+                  np.tile(FW_GOLD * 0.25, (k, 1)))
+      if u >= 1.0:
+        self._burst(rk[0], rk[1], rk[8])
+      else:
+        left.append(rk)
+    self.rockets = left
+
+    if len(self.age):
+      prev = self.pos.copy()
+      self.vel[:, 1] += 0.22 * h * dt  # gravity
+      self.vel *= np.exp(-self.drag * dt)[:, None]
+      self.pos += self.vel * dt
+      self.age += dt
+      t = self.age / self.life
+      bright = np.clip(1.0 - t, 0.0, 1.0) ** 1.4
+      bright[(t > 0.55) & (rng.random(len(t)) < 0.45)] = 0.0  # crackle as they die out
+      bright[t < 0.06] *= 1.6  # the burst itself is brighter
+      hot = np.clip(1.0 - t / 0.08, 0.0, 1.0)[:, None] * 0.5  # white-hot for a moment
+      rgb = (self.col + (1.0 - self.col) * hot) * (bright * self.GAIN / 3)[:, None]
+      for s in (1 / 3, 2 / 3, 1.0):  # sub-steps: continuous streaks, not dots
+        self._splat(prev[:, 0] + (self.pos[:, 0] - prev[:, 0]) * s,
+                    prev[:, 1] + (self.pos[:, 1] - prev[:, 1]) * s, rgb)
+      keep = (t < 1.0) & (self.pos[:, 1] < h + 10)
+      if not keep.all():
+        self.pos, self.vel, self.col = self.pos[keep], self.vel[keep], self.col[keep]
+        self.age, self.life, self.drag = self.age[keep], self.life[keep], self.drag[keep]
+
+    # the night lifts as soon as the last stars are dying out, not after they are gone
+    show = bool(self.launches or self.rockets or (self.age < 0.55 * self.life).any())
+    if show or len(self.age):
+      self.afterglow = int(0.6 * self.fps)
+    elif self.afterglow:
+      self.afterglow -= 1
+    target = 1.0 if show else 0.0
+    rate = dt / (0.5 if show else 1.2)  # night falls in 0.5 s, the light comes back in 1.2 s
+    self.env += max(-rate, min(rate, target - self.env))
+
+  def render(self, img, dim=1.0):
+    """Dims img (dim scales DIM) and lights it up with the burst flash in one colour
+    lookup, which returns a new image, then paints the fireworks onto that in place.
+    Upscaling and blending are the costly steps, so they only run on boxes around what
+    glows: one per run of lit columns (bursts left and right of the head = two boxes)."""
+    f = 1.0 - self.DIM * dim * (3 - 2 * self.env) * self.env ** 2  # smoothstep
+    fl = self.flash * dim
+    if f < 0.995 or fl.max() > 0.01:
+      lut = []
+      for c in fl * 255:  # dim, then screen-blend the flash colour over it
+        lut += [int(v * f + c - v * f * c / 255) for v in range(256)]
+      img = img.point(lut)
+    # Overexposure keeps the hue: where the brightest channel goes over 1, all three are
+    # scaled down together. Clipping each channel on its own drifts every colour to white.
+    b = self.buf
+    peak = np.maximum(np.maximum(b[..., 0], b[..., 1]), b[..., 2])
+    a = (b * (255.0 / np.maximum(peak, 1.0))[..., None]).astype(np.uint8)
+    lit = (a[..., 0] | a[..., 1] | a[..., 2]) > 0  # max(axis=2) over 3 channels is ~10x slower
+    pad = 14  # room for the glow around the stars
+    cols = np.convolve(lit.any(axis=0), np.ones(2 * pad + 1), "same") > 0
+    edges = np.diff(np.r_[0, cols.astype(np.int8), 0])
+    for x0, x1 in zip(np.flatnonzero(edges == 1).tolist(), np.flatnonzero(edges == -1).tolist()):
+      ys = np.flatnonzero(lit[:, x0:x1].any(axis=1))
+      y0, y1 = max(0, int(ys[0]) - pad), min(self.bh, int(ys[-1]) + 1 + pad)
+      crop = Image.fromarray(a[y0:y1, x0:x1])
+      glow = crop.reduce(2).filter(ImageFilter.GaussianBlur(3)).point(self.glow_lut)
+      light = ImageChops.add(crop, glow.resize(crop.size, Image.BILINEAR))
+      full = (2 * x0, 2 * y0, 2 * x1, 2 * y1)
+      region = img.crop(full)
+      img.paste(ImageChops.add(region, light.resize(region.size, Image.BILINEAR)), full[:2])
+    return img
+
+
+# ---------------------------------------------------------------- shake
+class Shake:
+  """Camera shake after an impact: the whole picture jolts a few pixels in random
+  directions, dying out within ~0.3 s."""
+
+  def __init__(self, fps, rng):
+    self.fps, self.rng = fps, rng
+    self.amp = 0.0
+
+  def kick(self, pixels):
+    self.amp = max(self.amp, pixels)
+
+  def stop(self):
+    self.amp = 0.0
+
+  @property
+  def active(self):
+    return self.amp >= 0.5
+
+  def apply(self, img):
+    """Returns img shifted; the uncovered edge strip keeps the unshifted picture, which
+    nobody notices in a jolt this short (cheaper than zooming to hide it)."""
+    if not self.active:
+      return img
+    dx, dy = (int(round(v)) for v in self.rng.normal(0, 1, 2) * self.amp)
+    self.amp *= 0.65
+    out = img.copy()
+    out.paste(img, (dx, dy))
+    return out
+
+
+# ---------------------------------------------------------------- stamps
+def fc_file(*patterns):
+  """Font file of the first fontconfig pattern (family:style) that is really installed."""
+  for pattern in patterns:
+    try:
+      out = subprocess.run(["fc-match", "-f", "%{family}|%{file}", pattern],
+                           capture_output=True, text=True, check=True).stdout
+    except (OSError, subprocess.CalledProcessError):
+      continue
+    fam, _, path = out.partition("|")
+    if pattern.split(":")[0] in fam and Path(path).is_file():
+      return path
+  return None
+
+
+class Stamp:
+  """A rubber stamp slammed onto the picture: it drops from big and faint onto the lower
+  middle of the frame (over the chest, so the face stays free), the picture jolts on the
+  impact, it holds a moment and fades. Ink with gaps and uneven density, like the real
+  thing. One stamp at a time: a new one replaces the one shown."""
+
+  WIDTH = 0.5    # of the frame width: readable in a small tile
+  CENTER = 0.74  # vertical position of the centre, of the frame height
+  DROP = 0.16    # s from the top of the throw to the impact
+  HOLD = 2.6     # s on the picture after the impact
+  FADE = 0.5     # s
+  INK = 0.95     # opacity of full ink
+  HALO = 0.35    # soft light rim under the ink, so it reads on a dark shirt too
+
+  def __init__(self, w, h, fps, rng, shake):
+    self.w, self.h, self.fps, self.rng, self.shake = w, h, fps, rng, shake
+    path = fc_file("Red Hat Display:black", "Noto Sans:bold", "DejaVu Sans:bold")
+    self.font = ImageFont.truetype(path, 100) if path else ImageFont.load_default(100)
+    # made up front (~25 ms each, a dropped frame if done on the trigger); a trigger only
+    # turns one at a random angle
+    self.faces = {kind: self._face(text, ink) for kind, (text, ink) in STAMPS.items()}
+    self.img = None   # the current stamp: ink colour (RGB) and its alpha mask (L),
+    self.mask = None  # rotated, at the final size
+    self.t = 0.0
+
+  @property
+  def active(self):
+    return self.img is not None
+
+  def stop(self):
+    self.img = None
+
+  def _face(self, text, ink):
+    """The stamp face at its final size, RGBA: double rounded border around the text,
+    ink with uneven density and gaps, a soft light rim underneath."""
+    rng, f = self.rng, self.font
+    l, t, r, b = f.getbbox(text)
+    tw, th = r - l, b - t
+    px, py = 46, 34       # padding inside the inner border
+    o, i, gap = 11, 4, 7  # outer and inner border width, gap between them
+    W, H = tw + 2 * (px + o + gap + i), th + 2 * (py + o + gap + i)
+    a = Image.new("L", (W, H), 0)
+    d = ImageDraw.Draw(a)
+    d.rounded_rectangle((0, 0, W - 1, H - 1), radius=26, outline=255, width=o)
+    d.rounded_rectangle((o + gap, o + gap, W - 1 - o - gap, H - 1 - o - gap), radius=16, outline=255, width=i)
+    d.text(((W - tw) / 2 - l, (H - th) / 2 - t), text, font=f, fill=255)
+    # ink: smooth patches of thinner ink, blotches with none, fine speckle
+    def noise(cells):
+      n = rng.random((max(2, H // cells), max(2, W // cells))).astype(np.float32)
+      return np.asarray(Image.fromarray((n * 255).astype(np.uint8)).resize((W, H), Image.BICUBIC),
+                        np.float32) / 255.0
+    density = 0.82 + 0.18 * noise(40)
+    gaps = np.where(noise(9) < 0.13, 0.35, 1.0) * np.where(rng.random((H, W)) < 0.03, 0.4, 1.0)
+    alpha = np.asarray(a, np.float32) / 255.0 * density * gaps * self.INK
+    stamp = Image.new("RGBA", (W, H), ink)
+    stamp.putalpha(Image.fromarray((alpha * 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(0.7)))
+    scale = self.WIDTH * self.w / W
+    stamp = stamp.resize((round(W * scale), round(H * scale)), Image.LANCZOS)
+    halo = Image.new("RGBA", stamp.size, (255, 255, 255))
+    halo.putalpha(stamp.getchannel("A").filter(ImageFilter.MaxFilter(5)).filter(ImageFilter.GaussianBlur(5))
+                  .point([int(v * self.HALO) for v in range(256)]))
+    return Image.alpha_composite(halo, stamp)
+
+  def trigger(self, kind):
+    stamp = self.faces[kind].rotate(self.rng.uniform(6, 13) * self.rng.choice((-1, 1)),
+                                    Image.BICUBIC, expand=True)
+    self.img, self.mask = stamp.convert("RGB"), stamp.getchannel("A")
+    self.cx = self.w * (0.5 + self.rng.uniform(-0.04, 0.04))
+    self.cy = self.h * self.CENTER
+    self.t = 0.0
+    self.hit = False
+
+  def step(self):
+    if self.img is None:
+      return
+    self.t += 1.0 / self.fps
+    if not self.hit and self.t >= self.DROP:
+      self.hit = True
+      self.shake.kick(0.014 * self.h)
+    if self.t >= self.DROP + self.HOLD + self.FADE:
+      self.img = None
+
+  def render(self, img):
+    """Pastes the stamp onto img in place."""
+    if self.img is None:
+      return img
+    t = self.t
+    if t < self.DROP:  # thrown down: shrinking faster and faster, ink getting solid
+      u = t / self.DROP
+      scale, alpha = 2.3 - 1.3 * u * u, 0.25 + 0.75 * u
+    else:  # a little squash on the impact, then still; fading at the end
+      k = (t - self.DROP) * self.fps
+      scale = 0.96 if k < 2 else 1.0
+      alpha = min(1.0, (self.DROP + self.HOLD + self.FADE - t) / self.FADE)
+    s, mask = self.img, self.mask
+    if scale != 1.0:
+      size = (max(1, round(s.width * scale)), max(1, round(s.height * scale)))
+      s, mask = s.resize(size, Image.BILINEAR), mask.resize(size, Image.BILINEAR)
+    if alpha < 0.999:
+      mask = mask.point([int(v * alpha) for v in range(256)])
+    img.paste(s, (round(self.cx - s.width / 2), round(self.cy - s.height / 2)), mask)
+    return img
+
+
 # ---------------------------------------------------------------- I/O
 def source_cmd(src, w, h, fps, mirror):
   base = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin"]
@@ -515,8 +921,47 @@ def sd_notify(msg):
     pass
 
 
-def pid_file():
-  return Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}") / "matrix-cam.pid"
+def runtime_path(name):
+  return Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}") / name
+
+
+def running_pid(pidf):
+  """PID of another live matrix-cam filter recorded in pidf, else None."""
+  try:
+    pid = int(pidf.read_text())
+    cmdline = Path(f"/proc/{pid}/cmdline").read_bytes()
+  except (OSError, ValueError):
+    return None
+  return pid if pid != os.getpid() and b"matrix-cam.py" in cmdline else None
+
+
+def open_command_fifo(path):
+  """The command FIFO, opened read-write: the filter itself then always counts as a
+  writer, so its read never hits EOF between commands, and as a reader, so a writer
+  never blocks while the filter runs."""
+  try:
+    if not stat.S_ISFIFO(path.lstat().st_mode):
+      path.unlink()
+      os.mkfifo(path, 0o600)
+  except FileNotFoundError:
+    os.mkfifo(path, 0o600)
+  return os.open(path, os.O_RDWR)
+
+
+def read_commands(fd, commands):
+  with open(fd, encoding="utf-8", errors="replace") as f:
+    for line in f:
+      if cmd := line.strip():
+        commands.put(cmd)
+
+
+def write_menu(path, modes, hidden=()):
+  """MENU as TSV for the rofi menu: id, key, kind, on (1/0), emoji, label, keywords.
+  Entries in hidden (unavailable in this filter) are left out, so the menu cannot offer them."""
+  tmp = path.with_name(path.name + ".tmp")
+  tmp.write_text("".join(f"{i}\t{key}\t{kind}\t{int(modes.get(i, False))}\t{emoji}\t{label}\t{kw}\n"
+                         for i, key, kind, emoji, label, kw in MENU if i not in hidden), encoding="utf-8")
+  tmp.replace(path)
 
 
 def find_loopback(label):
@@ -558,7 +1003,7 @@ def parse_args():
   p.add_argument("--glow", type=float, default=0.7, help="bloom strength")
   p.add_argument("--frames", type=int, default=0, help="stop after N frames (testing)")
   p.add_argument("--demo", action="store_true",
-                 help="row sweep right away, downpour at 2.5 s, code vision at 8 s")
+                 help="row sweep right away, downpour at 2.5 s, code vision at 8 s, fireworks at 14 s")
   p.add_argument("--code-seconds", type=float, default=4.0,
                  help="how long code vision holds once fully in (default: %(default)s)")
   p.add_argument("--code-font-size", type=int, default=9,
@@ -568,7 +1013,8 @@ def parse_args():
   p.add_argument("--mirror", action=argparse.BooleanOptionalAction, default=True,
                  help="flip left/right, like a mirror (default: on)")
   p.add_argument("--blur", type=float, default=12,
-                 help="background blur radius in px, 0 = off (default: %(default)s)")
+                 help="background blur radius in px; 0 = start with the blur off (the menu "
+                      "then turns it on at 12) (default: %(default)s)")
   p.add_argument("--rain-behind", action="store_true",
                  help="rain falls behind you instead of over the whole picture")
   p.add_argument("--model", default=str(DEFAULT_MODEL),
@@ -577,9 +1023,14 @@ def parse_args():
 
 
 def main():
-  if len(sys.argv) > 1 and sys.argv[1] in ("on", "off", "status", "effect", "burst", "code", "preview"):
+  if len(sys.argv) > 1 and sys.argv[1] in ("on", "off", "status", "menu", "fx", "clear", "preview"):
     sys.exit(f"matrix-cam.py is the filter itself; the control command is: matrix-cam {sys.argv[1]}")
   args = parse_args()
+  pidf = runtime_path("matrix-cam.pid")
+  if pid := running_pid(pidf):
+    # a second filter would take over the PID file and the command FIFO, and remove
+    # them on its way out — the first one would be left without a menu
+    sys.exit(f"matrix-cam: already running (pid {pid}); stop it first: matrix-cam off")
   w, h = (int(x) for x in args.size.lower().split("x"))
   if args.input == "auto":
     args.input = find_camera()
@@ -591,31 +1042,61 @@ def main():
                "(modprobe v4l2loopback card_label=... ?)")
 
   ren = Renderer(w, h, args.font_size, args)
+  # The person mask is always on: the blur can be switched on at any time, and effects
+  # like the fireworks go behind the person.
   seg = None
-  if args.blur > 0 or args.rain_behind:
-    try:
-      seg = Segmenter(args.model, w, h)
-    except Exception as e:  # missing model / onnxruntime: keep the camera working
-      print(f"matrix-cam: background segmentation off ({e})", file=sys.stderr)
+  try:
+    seg = Segmenter(args.model, w, h)
+  except Exception as e:  # missing model / onnxruntime: keep the camera working
+    print(f"matrix-cam: background segmentation off ({e})", file=sys.stderr)
   code = CodeVision(w, h, args.code_font_size, args.fps, np.random.default_rng(args.seed), args.code_seconds)
   st = State(ren.rows, ren.cols, ren.n_glyphs, args.fps, np.random.default_rng(args.seed))
-  enabled = [True]
+  fw = Fireworks(w, h, args.fps, np.random.default_rng(args.seed))
+  shake = Shake(args.fps, np.random.default_rng(args.seed))
+  stamp = Stamp(w, h, args.fps, np.random.default_rng(args.seed), shake)
+  blur_radius = args.blur if args.blur > 0 else 12.0
+  # the rain starts off (the menu turns it on), except in --demo, which shows everything
+  modes = {"rain": args.demo, "blur": seg is not None and args.blur > 0}
+  hidden = () if seg else ("blur",)
 
-  def on_usr1(*_):
-    trigger_burst(st)
+  def run(cmd):
+    """Applies one menu command; True when a mode changed (the menu file needs a rewrite)."""
+    if KIND.get(cmd) in ("mode", "filter") and cmd not in hidden:
+      modes[cmd] = not modes[cmd]
+      return True
+    if cmd == "downpour":
+      trigger_burst(st)
+    elif cmd == "code":
+      code.trigger()
+    elif cmd == "fireworks":
+      fw.trigger()
+    elif cmd in STAMPS:
+      stamp.trigger(cmd)
+    elif cmd == "clear":
+      clear_rain(st)
+      code.stop()
+      fw.stop()
+      stamp.stop()
+      shake.stop()
+      on = [i for i in modes if KIND[i] == "mode" and modes[i]]  # filters stay as they are
+      modes.update(dict.fromkeys(on, False))
+      return bool(on)
+    else:
+      print(f"matrix-cam: unknown command {cmd!r}", file=sys.stderr)
+    return False
 
-  def on_usr2(*_):
-    enabled[0] = not enabled[0]
-
-  signal.signal(signal.SIGUSR1, on_usr1)
-  signal.signal(signal.SIGUSR2, on_usr2)
-  signal.signal(signal.SIGRTMIN, lambda *_: code.trigger())
   signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
-  pidf = pid_file()
+  # Commands are applied by the main loop at the start of a frame, so effects never
+  # change state halfway through one.
+  commands = queue.SimpleQueue()
+  fifo, menu = runtime_path("matrix-cam.cmd"), runtime_path("matrix-cam.menu")
   try:
     pidf.write_text(f"{os.getpid()}\n")
+    fd = open_command_fifo(fifo)
+    threading.Thread(target=read_commands, args=(fd, commands), name="commands", daemon=True).start()
+    write_menu(menu, modes, hidden)
   except OSError as e:
-    print(f"matrix-cam: cannot write {pidf} ({e}); sway keys will not reach this instance", file=sys.stderr)
+    print(f"matrix-cam: no runtime control ({e}); the menu will not reach this instance", file=sys.stderr)
 
   src = subprocess.Popen(source_cmd(args.input, w, h, args.fps, args.mirror), stdout=subprocess.PIPE)
   sink = subprocess.Popen(sink_cmd(out, w, h, args.fps), stdin=subprocess.PIPE)
@@ -631,7 +1112,11 @@ def main():
   def reader():
     while True:
       buf = bytearray(w * h * 3)
-      if not read_exact(src.stdout, memoryview(buf)):
+      try:
+        ok = read_exact(src.stdout, memoryview(buf))
+      except (ValueError, OSError):  # the main thread closed the pipe on its way out
+        ok = False
+      if not ok:
         frames.put(None)
         return
       t0 = time.perf_counter()
@@ -639,8 +1124,8 @@ def main():
       if seg:
         img = Image.frombytes("RGB", (w, h), buf)
         person = seg.mask(img)
-        if args.blur > 0:
-          bg = blur_image(img, args.blur)
+        if modes["blur"]:  # switched by the main thread; a frame late at worst
+          bg = blur_image(img, blur_radius)
       dt = time.perf_counter() - t0
       stage1[0] += dt
       stage1[1] = max(stage1[1], dt)
@@ -655,33 +1140,54 @@ def main():
       buf, img, person, bg = item
       n += 1
       t0 = time.perf_counter()
-      tint = advance(st, args, n if args.demo else 0)
+      changed = False
+      while not commands.empty():
+        changed |= run(commands.get())
+      if changed:
+        try:
+          write_menu(menu, modes, hidden)
+        except OSError as e:
+          print(f"matrix-cam: cannot update {menu} ({e})", file=sys.stderr)
+      tint = advance(st, args, n if args.demo else 0, modes["rain"])
       out_bytes = buf
       if args.demo and n == int(8 * args.fps):
         code.trigger()
+      if args.demo and n == int(14 * args.fps):
+        fw.trigger()
       code.step()
-      fx = enabled[0] and (tint > 0.01 or st.inten.max() >= 0.004)
+      fw.step()
+      stamp.step()
+      fx = tint > 0.01 or st.inten.max() >= 0.004
       if code.state == "on":  # the whole picture is code: skip the rain work
         fx = False
-      if fx or seg or code.active:
+      # something to draw behind the person (needs the mask, and a background to draw on)
+      behind = person is not None and (fw.active or (fx and args.rain_behind))
+      if fx or bg is not None or behind or code.active or fw.active or stamp.active or shake.active:
         if img is None:
           img = Image.frombytes("RGB", (w, h), buf)
         if fx:
           img = ren.tint(img, tint)
-        if seg:
-          if bg is None:  # no blur, only --rain-behind
+        if bg is not None or behind:
+          if bg is None:  # blur off: a sharp background, just to draw behind the person
             bg = img.copy()
           elif fx:
             bg = ren.tint(bg, tint)  # tint and blur are both linear, so the order does not matter
           if fx and args.rain_behind:
             ren.overlay(bg, st)
+          if fw.active:
+            bg = fw.render(bg)
           img = Image.composite(img, bg, person)
+        elif fw.active:  # no person mask: over everything, and dim the person less
+          img = fw.render(img, dim=0.5)
         if code.active:
           code.sample(img, person)
         if fx and not (seg and args.rain_behind):
           ren.overlay(img, st)
         if code.active:
           img = code.render(img)
+        if stamp.active:  # on top of everything, it is a stamp on the picture
+          img = stamp.render(img)
+        img = shake.apply(img)
         out_bytes = img.tobytes()
       dt = time.perf_counter() - t0
       spent += dt
@@ -715,7 +1221,8 @@ def main():
         p.kill()
     try:
       if pidf.read_text().strip() == str(os.getpid()):
-        pidf.unlink()
+        for f in (fifo, menu, pidf):
+          f.unlink(missing_ok=True)
     except OSError:
       pass
   if n == 0:

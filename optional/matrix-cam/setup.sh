@@ -158,6 +158,6 @@ ensure_file_copy "$STEP_DIR/files/60-bindings-matrix-cam.conf" \
 log_info "Optional Matrix Cam setup complete"
 log_info "  Reload sway:   swaymsg reload"
 log_info "  Start / stop:  matrix-cam on | matrix-cam off   (then pick \"$LABEL\" in the app)"
-log_info "  Keys:          \$mod+Shift+m rain on/off, \$mod+Ctrl+m downpour"
+log_info "  Keys:          \$mod+Shift+m effects menu, \$mod+Ctrl+m clear all"
 log_info "  Tuning:        MATRIX_CAM_ARGS=\"...\" in ~/.config/matrix-cam/env (matrix-cam.py --help)"
 log_info "  Logs:          matrix-cam status / journalctl --user -u matrix-cam.service"
