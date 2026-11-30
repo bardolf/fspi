@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# optional: Matrix Cam virtual camera: webcam + digital rain, blur, effects menu (v4l2loopback akmod)
+# installed: test -x "$HOME/.local/bin/matrix-cam"
 set -euo pipefail
 
 STEP_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -54,6 +56,23 @@ while read -r kver; do
   run_sudo dnf install -y "${pkgs[@]}"
 done < <(rpm -q --qf '%{VERSION}-%{RELEASE}.%{ARCH}\n' kernel-core)
 
+# Dracut v posttrans takhle přitaženého kernel-core může selhat a rpm to spolkne
+# (return code 0) — stalo se při zstd 1.5.7 vs. libzstd 1.6.0 uprostřed upgradu.
+# Bez initramfs Fedora nepřepne výchozí jádro (95-set-boot-entry čeká na platný
+# initrd) a s LUKS by z něj ani nenabootovalo. kernel-install add zopakuje celý
+# posttrans: dracut, BLS záznam, přepnutí výchozího jádra (UPDATEDEFAULT).
+newest_core=$(rpm -q --qf '%{VERSION}-%{RELEASE}.%{ARCH}\n' kernel-core | sort -V | tail -1)
+if [[ -e "/boot/initramfs-$newest_core.img" ]]; then
+  log_debug "Kernel $newest_core has an initramfs"
+else
+  log_warn "Kernel $newest_core has no initramfs (dracut failed when it was installed) — re-running kernel-install"
+  if ! run_sudo kernel-install add "$newest_core" "/lib/modules/$newest_core/vmlinuz" ||
+    [[ ! -e "/boot/initramfs-$newest_core.img" ]]; then
+    log_error "Still no /boot/initramfs-$newest_core.img — don't boot $newest_core; see: sudo dracut -f --kver $newest_core"
+    exit 1
+  fi
+fi
+
 # --- Kernel module for the running kernel ---
 # Instalace akmodu spouští build na pozadí (posttrans); tady ho uděláme
 # synchronně, ať jde modul hned načíst. Když už ho pozadí stihlo, akmods jen
@@ -78,7 +97,10 @@ else
         run_sudo akmods --kernels "$newest_kver" --akmod v4l2loopback || true
         if modinfo -k "$newest_kver" v4l2loopback &>/dev/null; then
           log_error "  v4l2loopback is built for $newest_kver — reboot into it, then re-run this setup"
-          log_error "  (if GRUB doesn't boot it by default: sudo grubby --set-default /boot/vmlinuz-$newest_kver)"
+          default_kernel=$(run_sudo grubby --default-kernel 2>/dev/null || true)
+          if [[ "$default_kernel" != "/boot/vmlinuz-$newest_kver" ]]; then
+            log_error "  GRUB boots ${default_kernel:-?} by default — pick $newest_kver in the menu, or: sudo grubby --set-default /boot/vmlinuz-$newest_kver"
+          fi
         else
           log_error "  Building it for $newest_kver failed too. Build log: /var/cache/akmods/v4l2loopback/"
         fi
