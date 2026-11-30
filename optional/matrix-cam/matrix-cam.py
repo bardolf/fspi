@@ -416,6 +416,9 @@ class Segmenter:
     so.intra_op_num_threads = 2
     so.inter_op_num_threads = 1
     so.log_severity_level = 3
+    # No busy-waiting of the two threads after every run: at 30 runs a second that alone
+    # cost ~65 % of a core (measured, see optional/matrix-cam-rs/README.md)
+    so.add_session_config_entry("session.intra_op.allow_spinning", "0")
     self.sess = ort.InferenceSession(str(path), so, providers=["CPUExecutionProvider"])
     inp = self.sess.get_inputs()[0]
     self.name = inp.name
@@ -447,6 +450,7 @@ class FaceDetector:
     so.intra_op_num_threads = 2
     so.inter_op_num_threads = 1
     so.log_severity_level = 3  # the zoo export warns about every initializer
+    so.add_session_config_entry("session.intra_op.allow_spinning", "0")  # as in Segmenter
     self.sess = ort.InferenceSession(str(path), so, providers=["CPUExecutionProvider"])
     self.name = self.sess.get_inputs()[0].name
     self.scale = np.array((w, h, w, h), np.float32)

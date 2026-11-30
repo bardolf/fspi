@@ -58,14 +58,16 @@ the same work.
 | memory while streaming (PSS)     | ~500-520 MB   | **58 MB** |
 | memory idle (PSS)                | 264-375 MB    | 51 MB     |
 
-(Python as deployed, with face detection every third frame: 229 %.)
+(Python as deployed, with face detection every third frame: 229 %, and 137 % without
+the spinning — the Python filter has it off since, 30 fps all the same.)
 
 What the numbers say:
 
 - **onnxruntime's thread spinning** was the biggest single cost in both: its intra-op
   threads busy-wait after every inference, ~65-75 % of a core at 30 runs a second.
   One session option (`session.intra_op.allow_spinning = 0`) removes it; the Rust
-  binary has it off by default (`--ort-spin` turns it back on).
+  binary has it off by default (`--ort-spin` turns it back on), and so does the
+  Python filter since.
 - In the Python filter the two **ffmpeg processes alone** (MJPEG decode + scale +
   flip, then RGB -> YUV) take 60-75 % — more than the whole Rust binary. In Rust
   decoding is 1.7 ms, the I420 conversion 0.7 ms, and there are no pipes.
