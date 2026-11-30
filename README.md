@@ -195,8 +195,9 @@ helpers). Conventions and code style are documented in `AGENTS.md`.
   camera: v4l2loopback (akmod) fed by a Python filter that mirrors the real
   webcam, blurs the background (MediaPipe selfie segmentation via onnxruntime)
   and overlays occasional Matrix digital rain. Start/stop is a deliberate
-  `matrix-cam on|off` (while on it holds the real camera, so apps must pick
-  "Matrix Cam"). The effects (rain on/off, a downpour, code vision that turns
+  `matrix-cam on|off` (apps must then pick "Matrix Cam"; the filter takes the
+  real camera and the CPU only while one of them shows it). The effects (rain
+  on/off, a downpour, code vision that turns
   the whole picture into flowing code, fireworks behind you, fireworks that
   write CRISP / CETIN, SCHVÁLENO / ZAMÍTNUTO rubber stamps, a déjà vu that
   replays the last 1.5 s, a BRB card, a "ship computer" with just your head on an

@@ -2,7 +2,8 @@
 Description=Matrix Cam: webcam with Matrix digital rain on the v4l2loopback device
 Documentation=file://%h/scripts/matrix-cam.py
 
-# On demand only (no [Install]): while running it holds the real camera.
+# On demand only (no [Install]). While running it uses the real camera (and the CPU)
+# only while an app reads the Matrix Cam device; otherwise it idles with a black picture.
 # Start/stop by hand with `matrix-cam on|off` (~/.local/bin/matrix-cam).
 [Service]
 Type=notify

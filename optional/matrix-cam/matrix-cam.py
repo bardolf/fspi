@@ -6,7 +6,9 @@
 Deployed by optional/matrix-cam/setup.sh, which loads v4l2loopback as a "Matrix Cam"
 device. Normally started with `matrix-cam on` (the on-demand user unit matrix-cam.service,
 Type=notify, READY after the first frame reaches the loopback), but running this script
-directly in a terminal works too.
+directly in a terminal works too. On the loopback device the real camera and the effects run
+only while an app reads it (v4l2loopback's client usage event, plus 5 s); otherwise the
+device shows black, the camera is free and the filter idles.
 
 Try it without the loopback device:  matrix-cam.py -o preview --demo
 Background blur needs onnxruntime and the selfie segmentation model that setup.sh
@@ -28,6 +30,7 @@ import os
 import pwd
 import queue
 import re
+import select
 import signal
 import socket
 import stat
@@ -2786,6 +2789,59 @@ def does_mjpeg(dev):
     os.close(fd)
 
 
+VIDIOC_SUBSCRIBE_EVENT = 0x4020565A  # _IOW('V', 90, struct v4l2_event_subscription), 32 bytes
+VIDIOC_DQEVENT = 0x80885659  # _IOR('V', 89, struct v4l2_event), 136 bytes on 64-bit
+V4L2_EVENT_SUB_FL_SEND_INITIAL = 1
+# v4l2loopback's own event (V4L2_EVENT_PRIVATE_START + 0x08E00000 + 1): its count is 1 while
+# an app streams from the device, 0 when none does; sent on every STREAMON/STREAMOFF and close
+V4L2_EVENT_PRI_CLIENT_USAGE = 0x08000000 + 0x08E00000 + 1
+
+
+class Viewers:
+  """Whether an app is reading the loopback device, from v4l2loopback's client usage event.
+  The filter needs the real camera and the effects only while one does."""
+
+  LINGER = 5.0  # seconds to keep going after the last app stops (a call switching resolution)
+
+  def __init__(self, dev):
+    self.fd = os.open(dev, os.O_RDWR | os.O_NONBLOCK)  # neither a reader nor a writer of frames
+    try:
+      fcntl.ioctl(self.fd, VIDIOC_SUBSCRIBE_EVENT,
+                  struct.pack("=III20x", V4L2_EVENT_PRI_CLIENT_USAGE, 0, V4L2_EVENT_SUB_FL_SEND_INITIAL))
+    except OSError:
+      os.close(self.fd)
+      raise
+    self.count, self.left = 0, time.monotonic()
+    self.changed = threading.Event()
+    threading.Thread(target=self._run, name="viewers", daemon=True).start()
+
+  def watching(self):
+    return self.count > 0 or time.monotonic() - self.left < self.LINGER
+
+  def _run(self):
+    poll = select.poll()
+    poll.register(self.fd, select.POLLPRI)
+    ev = bytearray(136)
+    while True:
+      for _fd, mask in poll.poll():
+        if mask & (select.POLLERR | select.POLLHUP | select.POLLNVAL):
+          print("matrix-cam: lost the loopback client events; the camera stays on", file=sys.stderr)
+          self.count = 1
+          self.changed.set()
+          return
+      while True:
+        try:
+          fcntl.ioctl(self.fd, VIDIOC_DQEVENT, ev)
+        except OSError:  # ENOENT: no more queued
+          break
+        if struct.unpack_from("=I", ev, 0)[0] == V4L2_EVENT_PRI_CLIENT_USAGE:
+          count = struct.unpack_from("=I", ev, 8)[0]  # the union starts 8-aligned
+          if self.count and not count:
+            self.left = time.monotonic()
+          self.count = count
+          self.changed.set()
+
+
 def find_camera():
   # by-path links exist only for real (USB) cameras, never for v4l2loopback devices. Not by-id:
   # a built-in camera is often an RGB and an IR interface with the same serial, their by-id
@@ -3057,9 +3113,18 @@ def main():
   except OSError as e:
     print(f"matrix-cam: no runtime control ({e}); the menu will not reach this instance", file=sys.stderr)
 
-  src = subprocess.Popen(source_cmd(args.input, w, h, args.fps, args.mirror), stdout=subprocess.PIPE)
   sink = subprocess.Popen(sink_cmd(out, w, h, args.fps), stdin=subprocess.PIPE)
-  print(f"matrix-cam: {args.input} -> {out} ({w}x{h}@{args.fps}, grid {ren.cols}x{ren.rows})", file=sys.stderr)
+  # The camera and the effects only while an app reads the loopback device (plus the first
+  # frame, which checks the camera and makes the device a camera for apps to list). In
+  # between, the sink stays open with a black picture and the real camera is free.
+  viewers = None
+  if out.startswith("/dev/video"):
+    try:
+      viewers = Viewers(out)
+    except OSError as e:  # v4l2loopback older than 0.12.7, or not v4l2loopback at all
+      print(f"matrix-cam: cannot tell when an app reads {out} ({e}); the camera stays on", file=sys.stderr)
+  print(f"matrix-cam: {args.input} -> {out} ({w}x{h}@{args.fps}, grid {ren.cols}x{ren.rows})"
+        + (", camera only while an app reads it" if viewers else ""), file=sys.stderr)
 
   # Two-stage pipeline: a reader thread grabs frames and does the per-frame work that
   # does not depend on the rain (segmentation, background blur); the main thread does
@@ -3069,53 +3134,118 @@ def main():
   stage1 = [0.0, 0.0]  # total, worst (seconds)
 
   nread = [0]
+  cam = [None]  # the camera ffmpeg while it runs
+  quitting = threading.Event()
+
+  def wanted():
+    return viewers is None or viewers.watching() or nread[0] == 0
 
   def reader():
+    failing = False
     while True:
-      buf = bytearray(w * h * 3)
+      while not (wanted() or quitting.is_set()):
+        viewers.changed.wait(1)
+        viewers.changed.clear()
+      if quitting.is_set():
+        return
+      start = nread[0]
+      src = cam[0] = subprocess.Popen(source_cmd(args.input, w, h, args.fps, args.mirror), stdout=subprocess.PIPE)
+      ok = True
+      while ok and wanted() and not quitting.is_set():
+        ok = process(src)
+      src.terminate()
+      # drained rather than closed: ffmpeg finishes the frame it is writing and exits
+      # quietly, instead of a screenful of broken pipe errors in the journal
+      killer = threading.Timer(5, src.kill)
+      killer.start()
       try:
-        ok = read_exact(src.stdout, memoryview(buf))
-      except (ValueError, OSError):  # the main thread closed the pipe on its way out
-        ok = False
-      if not ok:
+        while src.stdout.read(1 << 16):
+          pass
+      except OSError:
+        pass
+      killer.cancel()
+      src.stdout.close()
+      src.wait()
+      cam[0] = None
+      if quitting.is_set():
+        return
+      if ok:  # nobody watching any more
+        continue
+      if nread[0] == 0:  # no frame ever: fail at start, like before
         frames.put(None)
         return
-      t0 = time.perf_counter()
-      img = person = bg = face = None
-      # every frame for the ship computer, every third for the effects around the head
-      nread[0] += 1
-      want_face = facedet is not None and (modes["ship"] or ship.active or modes["witness"]
-                                           or shades.active or nread[0] % 3 == 0)
-      if seg or want_face:
-        img = Image.frombytes("RGB", (w, h), buf)
-      if seg:
-        person = seg.mask(img)
-        if modes["blur"]:  # switched by the main thread; a frame late at worst
-          bg = blur_image(img, blur_radius)
-      if want_face:
-        face = facedet.detect(img)
-      dt = time.perf_counter() - t0
-      stage1[0] += dt
-      stage1[1] = max(stage1[1], dt)
-      frames.put((buf, img, person, bg, face))
+      if nread[0] > start:
+        failing = False
+      if not failing:  # taken by another app while nobody watched, or unplugged
+        print(f"matrix-cam: lost {args.input}; trying again every 3 s", file=sys.stderr)
+      failing = True
+      quitting.wait(3)
 
-  threading.Thread(target=reader, name="reader", daemon=True).start()
+  def process(src):
+    """Reads one frame from the camera and queues it with its stage 1 work; False at EOF."""
+    buf = bytearray(w * h * 3)
+    try:
+      if not read_exact(src.stdout, memoryview(buf)):
+        return False
+    except OSError:
+      return False
+    t0 = time.perf_counter()
+    img = person = bg = face = None
+    # every frame for the ship computer, every third for the effects around the head
+    nread[0] += 1
+    want_face = facedet is not None and (modes["ship"] or ship.active or modes["witness"]
+                                         or shades.active or nread[0] % 3 == 0)
+    if seg or want_face:
+      img = Image.frombytes("RGB", (w, h), buf)
+    if seg:
+      person = seg.mask(img)
+      if modes["blur"]:  # switched by the main thread; a frame late at worst
+        bg = blur_image(img, blur_radius)
+    if want_face:
+      face = facedet.detect(img)
+    dt = time.perf_counter() - t0
+    stage1[0] += dt
+    stage1[1] = max(stage1[1], dt)
+    frames.put((buf, img, person, bg, face))
+    return True
+
+  reading = threading.Thread(target=reader, name="reader", daemon=True)
+  reading.start()
+
+  def apply_commands():
+    changed = False
+    while not commands.empty():
+      changed |= run(commands.get())
+    if changed:
+      try:
+        write_menu(menu, modes, hidden)
+      except OSError as e:
+        print(f"matrix-cam: cannot update {menu} ({e})", file=sys.stderr)
 
   n = 0
+  blank = False  # the device shows black: nobody watching, the camera off
   spent, worst, t_report = 0.0, 0.0, time.monotonic()
   try:
-    while (item := frames.get()) is not None:
+    while True:
+      try:
+        item = frames.get(timeout=0.25)
+      except queue.Empty:  # the camera is off or (re)starting
+        apply_commands()  # the menu works meanwhile too
+        if not blank and not wanted():
+          live.set(None)  # no webcam stream for nobody; the next frame brings it back
+          dejavu.stop()  # nothing from this call replayed in the next one
+          # what the next app sees for the moment the camera takes to start, not an old picture
+          sink.stdin.write(bytes(w * h * 3))
+          sink.stdin.flush()
+          blank = True
+        continue
+      if item is None:
+        break
+      blank = False
       buf, img, person, bg, face = item
       n += 1
       t0 = time.perf_counter()
-      changed = False
-      while not commands.empty():
-        changed |= run(commands.get())
-      if changed:
-        try:
-          write_menu(menu, modes, hidden)
-        except OSError as e:
-          print(f"matrix-cam: cannot update {menu} ({e})", file=sys.stderr)
+      apply_commands()
       tint = advance(st, args, n if args.demo else 0, modes["rain"])
       out_bytes = buf
       if args.demo and n == int(8 * args.fps):
@@ -3256,17 +3386,23 @@ def main():
             f"{worst * 1000:.1f} ms worst; blur stage {stage1[0] / max(1, n) * 1000:.1f} ms avg, "
             f"{stage1[1] * 1000:.1f} ms worst", file=sys.stderr)
     live.set(None)  # stops its ffmpeg
-    src.terminate()
-    for f in (src.stdout, sink.stdin):
+    quitting.set()  # the reader stops the camera (quietly, as when nobody watches) and returns
+    deadline = time.monotonic() + 6
+    while reading.is_alive() and time.monotonic() < deadline:
       try:
-        f.close()
-      except (BrokenPipeError, OSError):
+        frames.get(timeout=0.1)  # so that it never waits on a full queue
+      except queue.Empty:
         pass
-    for p in (sink, src):
-      try:
-        p.wait(timeout=5)
-      except subprocess.TimeoutExpired:
-        p.kill()
+    if src := cam[0]:  # stuck: the hard way
+      src.kill()
+    try:
+      sink.stdin.close()
+    except (BrokenPipeError, OSError):
+      pass
+    try:
+      sink.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+      sink.kill()
     try:
       if pidf.read_text().strip() == str(os.getpid()):
         for f in (fifo, menu, pidf):

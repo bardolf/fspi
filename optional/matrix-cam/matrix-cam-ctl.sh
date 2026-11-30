@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # matrix-cam — ovládání Matrix Cam (optional/matrix-cam), nasazeno jako ~/.local/bin/matrix-cam
 #
-#   on        start the filter as a user service: grabs the real camera, feeds "Matrix Cam"
-#   off       stop it and release the real camera
+#   on        start the filter as a user service, feeding "Matrix Cam"; it uses the real
+#             camera (and the CPU) only while an app shows Matrix Cam
+#   off       stop it
 #   status    is it running, which device, which effects are on, recent log
 #   menu      rofi menu of the effects, always in the same order (by number): a number
 #             + Enter runs that one                                 — sway: $mod+Shift+m
@@ -103,7 +104,7 @@ list_fx() {
 start_from_menu() {
   local idx
   idx=$(printf '▶️  Start Matrix Cam\n' | rofi -dmenu -i -no-custom -format i -p "$LABEL" \
-    -mesg "Matrix Cam is off. Starting it takes the real camera — then pick \"$LABEL\" in the app.") || return 0
+    -mesg "Matrix Cam is off. Once on, pick \"$LABEL\" in the app; the real camera is used only while one shows it.") || return 0
   [[ "$idx" == 0 ]] || return 0
   if systemctl --user start "$UNIT"; then
     notify "On — pick \"$LABEL\" as the camera in the app"
@@ -196,7 +197,7 @@ case "${1:-status}" in
     elif systemctl --user start "$UNIT"; then
       echo "Matrix Cam on ($(loopback_dev || echo '?')) — pick \"$LABEL\" as the camera in the app"
       echo "  \$mod+Shift+m  effects menu    \$mod+Ctrl+m  clear all"
-      echo "  matrix-cam off  release the camera"
+      echo "  real camera used only while an app shows Matrix Cam;  matrix-cam off  to stop"
     else
       echo "Failed to start — journalctl --user -u $UNIT -n 20" >&2
       exit 1
