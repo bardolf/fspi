@@ -25,6 +25,8 @@ PACKAGES=(
   python3-onnxruntime
   # Půlšířková katakana pro znaky deště; bez ní skript spadne na samé číslice.
   google-noto-sans-mono-cjk-vf-fonts
+  # Živá pozadí z YouTube (ISS, Shibuya, Abbey Road): najde adresu HLS přenosu.
+  yt-dlp
   # v4l2-ctl --list-devices — ladění, kterou kameru aplikace vidí.
   v4l-utils
   libnotify

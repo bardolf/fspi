@@ -22,6 +22,7 @@ import argparse
 import collections
 import fcntl
 import html
+import io
 import json
 import os
 import pwd
@@ -96,8 +97,25 @@ MENU = (
   ("blur",     "26", "filter", "🌫️", "Background blur", "rozmazání pozadí rozostření"),
   ("privacy",  "27", "filter", "🔒",  "Privacy blur",    "soukromí rozmazat skrýt schovat privacy"),
   ("vhs",      "28", "mode",   "📼",  "VHS look",        "vhs kazeta video retro osmdesátky stará kamera"),
+  ("bg_iss",   "29", "mode",   "🛰️", "Live behind me: ISS", "živě pozadí vesmír stanice země iss nasa"),
+  ("bg_shibuya", "30", "mode", "🚦",  "Live behind me: Shibuya", "živě pozadí tokio japonsko křižovatka shibuya"),
+  ("bg_abbey", "31", "mode",   "🚶",  "Live behind me: Abbey Road", "živě pozadí londýn přechod abbey road"),
+  ("bg_snezka", "32", "mode",  "🏔️", "Live behind me: Sněžka", "živě pozadí hory krkonoše sněžka kamera"),
 )
 KIND = {i: kind for i, _key, kind, *_ in MENU}
+
+# Live backgrounds: menu id -> (badge, source, search for the stream when the address
+# no longer works). YouTube live streams go through yt-dlp (their ids change when a stream
+# restarts, hence the search); an image is fetched again every minute.
+LIVE_BACKGROUNDS = {
+  "bg_iss": ("ISS · NASA", "https://www.youtube.com/watch?v=ROboUHfPUrU",
+             "ytsearch8:Live High-Definition Views from the International Space Station Official NASA Stream"),
+  "bg_shibuya": ("Shibuya · FNN", "https://www.youtube.com/watch?v=dfVK7ld38Ys",
+                 "ytsearch8:FNN いまの渋谷 スクランブル交差点 ライブカメラ"),
+  "bg_abbey": ("Abbey Road · EarthCam", "https://www.youtube.com/watch?v=zMCea32gpmg",
+               "ytsearch8:EarthCam Live Abbey Road Crossing London"),
+  "bg_snezka": ("Sněžka · spindleruv-mlyn.com", "https://api.spindleruv-mlyn.com/_kamera/cam17.jpg", None),
+}
 
 # Fireworks that write a word: menu id -> the word
 WORDS = {"fw_crisp": "CRISP", "fw_cetin": "CETIN"}
@@ -2609,6 +2627,118 @@ class Caption:
     return img
 
 
+# ---------------------------------------------------------------- live backgrounds
+class LiveBackground:
+  """A live webcam behind you instead of the room (the person mask keeps you in front):
+  the ISS, the Shibuya crossing, Abbey Road or Sněžka. A worker thread brings the frames:
+  for a YouTube live stream yt-dlp finds the HLS address and ffmpeg decodes it, 10 frames
+  a second, already scaled and cropped to the picture; an image is fetched every minute.
+  When the stream drops it tries again; until the first frame arrives your own background
+  stays. A small badge in the corner names the source. One at a time; on/off modes."""
+
+  FPS = 10
+
+  def __init__(self, w, h):
+    self.w, self.h = w, h
+    self.source, self.frame = None, None
+    self.stop_flag, self.proc = threading.Event(), None
+    self.font = load_font(round(0.03 * h), "Red Hat Display:bold", "Noto Sans:bold", "DejaVu Sans:bold")
+
+  @property
+  def active(self):
+    return self.source is not None
+
+  def set(self, source):
+    """Switches to source (a LIVE_BACKGROUNDS id), or off with None."""
+    if source == self.source:
+      return
+    self.stop_flag.set()
+    if self.proc:
+      try:
+        self.proc.kill()
+      except OSError:
+        pass
+    self.source, self.frame, self.proc = source, None, None
+    if source:
+      self.stop_flag = threading.Event()
+      threading.Thread(target=self._run, args=(source, self.stop_flag), name="live", daemon=True).start()
+
+  def _cover(self, img):
+    """img scaled to cover the picture, the overflow cropped evenly."""
+    s = max(self.w / img.width, self.h / img.height)
+    img = img.resize((max(self.w, round(img.width * s)), max(self.h, round(img.height * s))), Image.BILINEAR)
+    x, y = (img.width - self.w) // 2, (img.height - self.h) // 2
+    return img.crop((x, y, x + self.w, y + self.h))
+
+  @staticmethod
+  def _stream(url, search):
+    """The HLS address of a YouTube live stream; if the video is gone, the first live
+    result of the search."""
+    def hls(u):
+      out = subprocess.run(["yt-dlp", "-q", "--no-warnings", "-g", "-f", "bv*[height<=480]/b", u],
+                           capture_output=True, text=True, timeout=45)
+      if out.returncode or not out.stdout.strip():
+        raise RuntimeError(out.stderr.strip().splitlines()[-1] if out.stderr.strip() else "no stream")
+      return out.stdout.split()[0]
+    try:
+      return hls(url)
+    except Exception:
+      if not search:
+        raise
+      found = subprocess.run(["yt-dlp", "--no-warnings", "--flat-playlist", "--print", "%(id)s %(live_status)s",
+                              search], capture_output=True, text=True, timeout=60).stdout.split("\n")
+      for line in found:
+        vid, _, status = line.partition(" ")
+        if status.strip() == "is_live":
+          return hls(f"https://www.youtube.com/watch?v={vid}")
+      raise
+
+  def _run(self, source, stop):
+    _badge, url, search = LIVE_BACKGROUNDS[source]
+    w, h = self.w, self.h
+    while not stop.is_set():
+      try:
+        if not url.startswith("https://www.youtube.com/"):  # an image: again every minute
+          self.frame = self._cover(Image.open(io.BytesIO(urllib.request.urlopen(
+            urllib.request.Request(url, headers={"User-Agent": "matrix-cam/1.0"}), timeout=15).read())).convert("RGB"))
+          stop.wait(60)
+          continue
+        stream = self._stream(url, search)
+        vf = f"fps={self.FPS},scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}"
+        # -re: frames at the stream's own pace, not each HLS segment decoded in one burst
+        # (a jumpy background and CPU spikes) followed by a wait for the next one
+        proc = subprocess.Popen(["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-re", "-i", stream,
+                                 "-an", "-vf", vf, "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+                                stdout=subprocess.PIPE)
+        self.proc = proc
+        size = w * h * 3
+        while not stop.is_set():
+          buf = proc.stdout.read(size)
+          if len(buf) < size:
+            break
+          self.frame = Image.frombytes("RGB", (w, h), buf)
+        proc.kill()
+        proc.wait()
+      except Exception as e:
+        print(f"matrix-cam: live background {source}: {e}", file=sys.stderr)
+      stop.wait(10)  # the stream dropped or failed: try again in a while
+
+  def badge(self, img):
+    """● LIVE and the source in the top right corner; img in place."""
+    text = ("ŽIVĚ  " if self.frame is not None else "PŘIPOJUJI  ") + LIVE_BACKGROUNDS[self.source][0]
+    d = ImageDraw.Draw(img)
+    l, t, r, b = self.font.getbbox(text)
+    pad = round(0.012 * self.h)
+    dot = (b - t)
+    x1, y0 = int(0.97 * self.w), int(0.04 * self.h)
+    x0 = x1 - (r - l) - dot - 3 * pad
+    d.rounded_rectangle((x0, y0, x1, y0 + (b - t) + 2 * pad), radius=pad, fill=(0, 0, 0))
+    d.ellipse((x0 + pad, y0 + pad + dot * 0.15, x0 + pad + dot * 0.7, y0 + pad + dot * 0.85),
+              fill=(230, 30, 40) if self.frame is not None else (150, 150, 150))
+    d.text((x0 + 2 * pad + dot * 0.7 - l, y0 + pad - t), text, font=self.font, fill=(245, 245, 245))
+    return img
+
+
 # ---------------------------------------------------------------- I/O
 def source_cmd(src, w, h, fps, mirror):
   base = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin"]
@@ -2844,12 +2974,18 @@ def main():
   # the rain starts off (the menu turns it on), except in --demo, which shows everything
   modes = {"rain": args.demo, "blur": seg is not None and args.blur > 0, "brb": False, "ship": False,
            "privacy": False, "winter": False, "witness": False, "ticker": False, "vhs": False}
-  hidden = (() if seg else ("blur",)) + (() if facedet else ("ship",))
+  live = LiveBackground(w, h)
+  modes.update(dict.fromkeys(LIVE_BACKGROUNDS, False))
+  # without the person mask there is no background to swap or blur
+  hidden = (() if seg else ("blur", *LIVE_BACKGROUNDS)) + (() if facedet else ("ship",))
 
   def run(cmd):
     """Applies one menu command; True when a mode changed (the menu file needs a rewrite)."""
     if KIND.get(cmd) in ("mode", "filter") and cmd not in hidden:
       modes[cmd] = not modes[cmd]
+      if cmd in LIVE_BACKGROUNDS and modes[cmd]:  # one live background at a time
+        for other in LIVE_BACKGROUNDS:
+          modes[other] = other == cmd
       if cmd == "privacy" and modes[cmd]:
         dejavu.stop()  # it must not replay what was on screen before
       return True
@@ -3011,22 +3147,27 @@ def main():
       shades.step()
       onfire.step()
       caption.step()
+      live.set(next((k for k in LIVE_BACKGROUNDS if modes[k]), None))
+      live_frame = live.frame if person is not None else None
       fx = tint > 0.01 or st.inten.max() >= 0.004
       if code.state == "on":  # the whole picture is code: skip the rain work
         fx = False
       # something to draw behind the person (needs the mask, and a background to draw on)
       behind = person is not None and (fw.active or wfw.active or halo.active or winter.active
-                                       or clones.active or onfire.active or (fx and args.rain_behind))
+                                       or clones.active or onfire.active or live_frame is not None
+                                       or (fx and args.rain_behind))
       if fx or bg is not None or behind or any(e.active for e in (
           code, fw, wfw, stamp, shake, away, ship, confetti, halo, mind, privacy, winter,
-          nametag, clones, witness, ticker, vhs, shades, onfire, caption)):
+          nametag, clones, witness, ticker, vhs, shades, onfire, caption, live)):
         if img is None:
           img = Image.frombytes("RGB", (w, h), buf)
         raw = img  # the camera as it is, for the ship computer
         if fx:
           img = ren.tint(img, tint)
         if bg is not None or behind:
-          if bg is None:  # blur off: a sharp background, just to draw behind the person
+          if live_frame is not None:  # a live webcam instead of the room
+            bg = ren.tint(live_frame.copy(), tint) if fx else live_frame.copy()
+          elif bg is None:  # blur off: a sharp background, just to draw behind the person
             bg = img.copy()
           elif fx:
             bg = ren.tint(bg, tint)  # tint and blur are both linear, so the order does not matter
@@ -3076,6 +3217,8 @@ def main():
           img = ticker.render(img)
         if caption.active:
           img = caption.render(img)
+        if live.active:
+          img = live.badge(img)
         if code.active:
           code.sample(img, person)
         if fx and not (seg and args.rain_behind):
@@ -3112,6 +3255,7 @@ def main():
       print(f"matrix-cam: {n} frames; rain stage {spent / max(1, n) * 1000:.1f} ms avg, "
             f"{worst * 1000:.1f} ms worst; blur stage {stage1[0] / max(1, n) * 1000:.1f} ms avg, "
             f"{stage1[1] * 1000:.1f} ms worst", file=sys.stderr)
+    live.set(None)  # stops its ffmpeg
     src.terminate()
     for f in (src.stdout, sink.stdin):
       try:
