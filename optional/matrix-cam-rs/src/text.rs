@@ -78,8 +78,9 @@ impl Font {
     Font::from_font(self.font.clone(), size)
   }
 
+  /// Rounded up to a whole pixel, as FreeType gives it to PIL (the baseline of d.text).
   pub fn ascent(&self) -> f32 {
-    self.font.as_scaled(self.scale).ascent()
+    self.font.as_scaled(self.scale).ascent().ceil()
   }
 
   /// Below the baseline, positive.
@@ -129,7 +130,7 @@ impl Font {
   fn glyphs(&self, text: &str, mut f: impl FnMut(&ab_glyph::OutlinedGlyph)) {
     let sf = self.font.as_scaled(self.scale);
     let (mut x, mut prev) = (0.0, None);
-    let base = sf.ascent();
+    let base = sf.ascent().ceil(); // FreeType's, which PIL uses: a whole pixel
     for ch in text.chars() {
       let id = sf.glyph_id(ch);
       if let Some(p) = prev {

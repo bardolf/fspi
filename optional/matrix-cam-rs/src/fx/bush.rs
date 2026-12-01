@@ -26,8 +26,11 @@ pub struct Bush {
   /// the leaves moving: 1 while you move, dying down after
   stir: f32,
   t: f32,
-  /// made the first time it is switched on
+  /// made the first time it is switched on, on a thread of its own (~35 ms: not on the
+  /// frame); the hedge comes in once it is there
   made: Option<Made>,
+  making: Option<std::thread::JoinHandle<Made>>,
+  make_rng: Option<Rng>,
   /// the front leaves laid out around you (at each switch-on, from where you are)
   laid: bool,
   /// where you back in to: the middle of your face
@@ -62,12 +65,15 @@ impl Bush {
   const OUT: f32 = 1.1; // s: coming back out
   const BACK: f32 = 0.12; // how much smaller you get, gone in
 
-  pub fn new(w: usize, h: usize, fps: f32, rng: Rng) -> Bush {
+  pub fn new(w: usize, h: usize, fps: f32, mut rng: Rng) -> Bush {
+    let make_rng = Some(rng.fork());
     Bush {
       w,
       h,
       dt: 1.0 / fps,
       rng,
+      making: None,
+      make_rng,
       on: false,
       k: 0.0,
       hold: 0.0,
@@ -82,7 +88,7 @@ impl Bush {
   }
 
   pub fn active(&self) -> bool {
-    self.on || self.k > 0.0
+    (self.on && self.made.is_some()) || self.k > 0.0
   }
 
   /// At once, no backing out: the panic key.
@@ -92,6 +98,20 @@ impl Bush {
   }
 
   pub fn step(&mut self) {
+    if self.on && self.made.is_none() && self.making.is_none() {
+      let (w, h, rng) = (self.w, self.h, self.make_rng.take().unwrap_or_else(|| self.rng.fork()));
+      match std::thread::Builder::new().name("bush".into()).spawn(move || Self::make(w, h, rng)) {
+        Ok(j) => self.making = Some(j),
+        Err(e) => eprintln!("matrix-cam-rs: bush: {e}"),
+      }
+    }
+    if self.making.as_ref().is_some_and(|j| j.is_finished()) {
+      self.made = Some(self.making.take().unwrap().join().expect("the hedge"));
+    }
+    if !self.active() {
+      self.t = 0.0; // (a clock left running for days would lose its fractions)
+      return;
+    }
     let dt = self.dt;
     self.t += dt;
     let p0 = self.p;
@@ -112,7 +132,7 @@ impl Bush {
         self.laid = false; // next time around wherever you are then
       }
     }
-    self.stir = if self.p != p0 { 1.0 } else { self.stir * 0.93 };
+    self.stir = if self.p != p0 { 1.0 } else { self.stir * (-dt / 0.45).exp() };
   }
 
   /// A leaf: a pointed lens, split along its midrib into a lit and a shaded half.
@@ -153,9 +173,8 @@ impl Bush {
       .collect()
   }
 
-  fn make(&mut self) -> Made {
-    let (w, h) = (self.w, self.h);
-    let rng = &mut self.rng;
+  fn make(w: usize, h: usize, mut rng: Rng) -> Made {
+    let rng = &mut rng;
     // the hedge: dark depths, then three layers of leaves, each nearer and brighter
     let mut hedge = Rgb::filled(w, h, [10, 28, 10]);
     for (cov, len, k) in [(1.3, (0.035, 0.055), 0.42), (1.0, (0.032, 0.05), 0.68), (0.8, (0.03, 0.048), 1.0)] {
@@ -221,14 +240,11 @@ impl Bush {
     draw::polygon(img, &pts, [v]);
   }
 
-  /// img: the picture so far (you over the room); raw: the camera picture (you); person:
-  /// the person mask.
-  pub fn render(&mut self, img: &mut Rgb, raw: &Rgb, person: &Gray, head: Head) {
-    if !self.active() {
+  /// img: the picture so far (you over the room, tinted); raw: the camera picture (you,
+  /// untinted); person: the person mask; tint: the green Matrix tint of the rest.
+  pub fn render(&mut self, img: &mut Rgb, raw: &Rgb, person: &Gray, head: Head, tint: f32) {
+    if !self.active() || self.made.is_none() {
       return;
-    }
-    if self.made.is_none() {
-      self.made = Some(self.make());
     }
     if !self.laid {
       self.lay(head);
@@ -236,9 +252,15 @@ impl Bush {
     let (w, h) = (self.w, self.h);
     let e = self.p * self.p * (3.0 - 2.0 * self.p); // eased
     let made = self.made.as_ref().unwrap();
-    // the hedge instead of the room
-    if self.k >= 1.0 {
+    // the hedge instead of the room; in the tint of the rest: when it is all hedge, the
+    // whole picture is tinted at the end, while it comes and goes the hedge alone
+    let tint_all = self.k >= 1.0;
+    if tint_all {
       img.px.copy_from_slice(&made.hedge.px);
+    } else if tint > 0.01 {
+      let mut hedge = made.hedge.clone();
+      crate::fx::tint(&mut hedge, tint);
+      img.blend(&hedge, self.k);
     } else {
       img.blend(&made.hedge, self.k);
     }
@@ -259,6 +281,9 @@ impl Bush {
           (you, mask) = (you.resize(sw, sh, Filter::Bilinear), mask.resize(sw, sh, Filter::Bilinear));
         }
         you.scale(1.0 - 0.45 * e);
+        if !tint_all {
+          crate::fx::tint(&mut you, tint);
+        }
         if op < 1.0 {
           mask.point1(&lut1(|v| v * op));
         }
@@ -282,6 +307,9 @@ impl Bush {
         }
       }
     }
+    if tint_all {
+      crate::fx::tint(img, tint);
+    }
   }
 }
 
@@ -303,13 +331,17 @@ mod tests {
     let head = tr.head(Some(&sc.person));
     let mut b = Bush::new(w, h, 30.0, Rng::new(4));
     b.on = true;
+    while !b.active() {
+      b.step();
+      std::thread::sleep(std::time::Duration::from_millis(5));
+    }
     let mut i = 0;
     for n in 0..170 {
       b.step();
       if n % 24 == 0 {
         let mut img = sc.img.clone();
         let t0 = std::time::Instant::now();
-        b.render(&mut img, &sc.img, &sc.person, head);
+        b.render(&mut img, &sc.img, &sc.person, head, 0.0);
         eprintln!("frame {n}: {:?}", t0.elapsed());
         testkit::save(&out, i, &img);
         i += 1;

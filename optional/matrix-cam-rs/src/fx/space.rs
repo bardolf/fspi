@@ -224,6 +224,9 @@ pub struct Crawl {
   dt: f32,
   stars: Rgb,
   strip: Option<Gray>, // the text, made at the first run (crawl.txt is read then)
+  /// its fonts, loaded up front (fontconfig and the files take ~30 ms: not mid-call)
+  title_f: Font,
+  body_f: Font,
   coef: [f64; 8],
   fade: Vec<u8>, // per output row: far away the text fades into the dark
   t: Option<f32>,
@@ -269,7 +272,9 @@ Teď se celý tým sešel na tomto meetingu, aby rozhodl o osudu dalšího relea
         (u * u * (3.0 - 2.0 * u) * 255.0) as u8
       })
       .collect();
-    Crawl { w, h, dt: 1.0 / fps, stars, strip: None, coef, fade, t: None, end: 0.0 }
+    let fonts = ["Red Hat Display:bold", "Noto Sans:bold", "DejaVu Sans:bold"];
+    let (title_f, body_f) = (Font::load(64.0, &fonts), Font::load(44.0, &fonts));
+    Crawl { w, h, dt: 1.0 / fps, stars, strip: None, title_f, body_f, coef, fade, t: None, end: 0.0 }
   }
 
   fn text() -> String {
@@ -280,9 +285,7 @@ Teď se celý tým sešel na tomto meetingu, aby rozhodl o osudu dalšího relea
   }
 
   /// The text on the flat plane, L: centred title lines, then justified paragraphs.
-  fn make_strip() -> Gray {
-    let fonts = ["Red Hat Display:bold", "Noto Sans:bold", "DejaVu Sans:bold"];
-    let (title_f, body_f) = (Font::load(64.0, &fonts), Font::load(44.0, &fonts));
+  fn make_strip(title_f: &Font, body_f: &Font) -> Gray {
     let tw = Self::TW as f32;
     let space = body_f.length(" ");
     let text = Self::text();
@@ -352,7 +355,7 @@ Teď se celý tým sešel na tomto meetingu, aby rozhodl o osudu dalšího relea
   }
 
   pub fn trigger(&mut self) {
-    let strip_h = self.strip.get_or_insert_with(Self::make_strip).h as f64;
+    let strip_h = self.strip.get_or_insert_with(|| Self::make_strip(&self.title_f, &self.body_f)).h as f64;
     self.t = Some(0.0);
     // over when the last line is half faded away: the plane's row seen a fifth of the way down
     let [_, _, _, d, e, f, g, h] = self.coef;
@@ -538,6 +541,9 @@ impl Hologram {
       State::Opening if self.t >= Self::ON => self.state = State::On,
       State::Closing if self.t >= Self::OFF => self.state = State::Off,
       _ => {}
+    }
+    if self.state == State::Off {
+      (self.t, self.age) = (0.0, 0.0); // (clocks left running for days would lose their fractions)
     }
     self.glitch.retain_mut(|g| {
       g[0] -= 1;

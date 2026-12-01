@@ -71,7 +71,8 @@ fn div255_floor(x: u32) -> u8 {
   ((x + 1 + (x >> 8)) >> 8) as u8
 }
 
-/// x / 255, rounded, for x up to 255 * 255 * 2 (PIL's MULDIV255 trick).
+/// x / 255, rounded, for x up to 255 * 255 (PIL's MULDIV255 trick; from 65153 on it
+/// wraps to 0).
 #[inline(always)]
 fn div255(x: u32) -> u8 {
   let t = x + 128;
@@ -452,6 +453,9 @@ impl<const CH: usize> Image<CH> {
   /// may not reach past the edges). RGBA is resized premultiplied, as Pillow does ("RGBa"):
   /// the transparent black around a shape does not darken its edges.
   pub fn resize_box(&self, w: usize, h: usize, f: Filter, b: [f32; 4]) -> Self {
+    if (w, h) == self.size() && b == [0.0, 0.0, self.w as f32, self.h as f32] {
+      return self.clone(); // as PIL: the same size is a copy (no premultiplied round trip)
+    }
     if CH == 4 && f != Filter::Nearest {
       let mut r = self.premultiplied().resize_plain(w, h, f, b);
       r.unpremultiply();
@@ -673,13 +677,26 @@ impl<const CH: usize> Image<CH> {
   }
 
   /// img.rotate(deg, BILINEAR, expand=True): counter-clockwise by deg degrees, the canvas
-  /// grown to hold all of it, black (transparent) around.
+  /// grown to hold all of it, black (transparent) around. The size as PIL works it out:
+  /// the corners turned about the centre, ceil(max) - floor(min) each way, with sin and
+  /// cos rounded to 15 places (so that 90° gives exactly w and h swapped).
   pub fn rotate_expand(&self, deg: f32) -> Self {
-    let (s, c) = deg.to_radians().sin_cos();
-    let (w, h) = (self.w as f32, self.h as f32);
-    // (less a hair: cos 90° is 4e-8 in f32, which must not add a whole pixel)
-    let nw = (w * c.abs() + h * s.abs() - 1e-3).ceil().max(1.0) as usize;
-    let nh = (w * s.abs() + h * c.abs() - 1e-3).ceil().max(1.0) as usize;
+    let r15 = |v: f64| (v * 1e15).round() / 1e15;
+    let a = f64::from(deg).to_radians();
+    let (s64, c64) = (r15(a.sin()), r15(a.cos()));
+    let (w, h) = (self.w as f64, self.h as f64);
+    let (mut xs, mut ys) = ([0f64; 4], [0f64; 4]);
+    for (i, (x, y)) in [(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)].into_iter().enumerate() {
+      let (dx, dy) = (x - w / 2.0, y - h / 2.0);
+      (xs[i], ys[i]) = (c64 * dx + s64 * dy + w / 2.0, -s64 * dx + c64 * dy + h / 2.0);
+    }
+    let extent = |v: &[f64; 4]| {
+      let (lo, hi) = v.iter().fold((f64::MAX, f64::MIN), |(lo, hi), &x| (lo.min(x), hi.max(x)));
+      (hi.ceil() - lo.floor()).max(1.0) as usize
+    };
+    let (nw, nh) = (extent(&xs), extent(&ys));
+    let (s, c) = (s64 as f32, c64 as f32);
+    let (w, h) = (w as f32, h as f32);
     let (cx, cy, ncx, ncy) = (w / 2.0, h / 2.0, nw as f32 / 2.0, nh as f32 / 2.0);
     // output -> input: rotate back by +deg (y points down, so counter-clockwise on screen)
     self.affine(nw, nh, [c, -s, cx - c * ncx + s * ncy, s, c, cy - s * ncx - c * ncy])
@@ -743,10 +760,13 @@ impl<const CH: usize> Image<CH> {
     }
     i += 1;
     let want = if CH == 3 { "P6" } else { "P5" };
-    anyhow::ensure!(fields[0] == want, "{}: {} is not {want}", path.as_ref().display(), fields[0]);
+    let name = path.as_ref().display();
+    anyhow::ensure!(fields[0] == want, "{name}: {} is not {want}", fields[0]);
     let (w, h): (usize, usize) = (fields[1].parse()?, fields[2].parse()?);
-    anyhow::ensure!(data.len() >= i + w * h * CH, "{}: short", path.as_ref().display());
-    Ok(Self::from_vec(w, h, data[i..i + w * h * CH].to_vec()))
+    anyhow::ensure!(fields[3] == "255", "{name}: maxval {} (only 8-bit, 255, is read)", fields[3]);
+    let n = w.checked_mul(h).and_then(|v| v.checked_mul(CH)).filter(|&n| n > 0 && data.len() >= i + n);
+    let Some(n) = n else { anyhow::bail!("{name}: size {w}x{h} does not match the data") };
+    Ok(Self::from_vec(w, h, data[i..i + n].to_vec()))
   }
 }
 
@@ -763,7 +783,7 @@ struct Kernel {
 impl Kernel {
   fn new(in_size: usize, out_size: usize, in0: f32, in1: f32, f: Filter) -> Kernel {
     let (support, filt): (f32, fn(f32) -> f32) = match f {
-      Filter::Box => (0.5, |x| if (-0.5..0.5).contains(&x) { 1.0 } else { 0.0 }),
+      Filter::Box => (0.5, |x| if x > -0.5 && x <= 0.5 { 1.0 } else { 0.0 }), // PIL's (-0.5, 0.5]
       Filter::Bilinear => (1.0, |x| (1.0 - x.abs()).max(0.0)),
       Filter::Bicubic => (2.0, |x| {
         let (a, x) = (-0.5f32, x.abs());
@@ -952,6 +972,17 @@ impl Rgba {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  /// Against Pillow 12: BOX's (-0.5, 0.5] interval (an enlargement keeps every pixel) and
+  /// rotate(expand=True)'s size.
+  #[test]
+  fn box_and_rotate_like_pil() {
+    let g = Gray::from_vec(2, 1, vec![200, 200]);
+    assert_eq!(g.resize(3, 1, Filter::Box).px, vec![200, 200, 200]);
+    for (deg, size) in [(12.0, (109, 81)), (-33.0, (115, 105)), (90.0, (61, 97)), (45.0, (113, 113))] {
+      assert_eq!(Rgba::new(97, 61).rotate_expand(deg).size(), size, "{deg}");
+    }
+  }
 
   #[test]
   fn resize_keeps_flat_and_size() {

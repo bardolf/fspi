@@ -1,5 +1,5 @@
-//! Pulp: the chapter title card and the pulp magazine cover mode. These are Rust only: the Python filter stays as it was and has none of them
-//! (its menu does not offer them either, each filter publishes its own).
+//! Pulp: the chapter title card and the pulp magazine cover mode. These are Rust only: the
+//! Python filter stays as it was and has none of them.
 
 use std::f32::consts::TAU;
 use std::path::PathBuf;
@@ -25,6 +25,9 @@ pub struct Chapter {
   grain: Vec<Gray>,
   dy: i32,
   t: Option<f32>,
+  /// the fonts, loaded up front (fontconfig and the font files take ~30 ms: not at the cut)
+  title_f: Font,
+  label_f: Font,
 }
 
 impl Chapter {
@@ -39,7 +42,10 @@ impl Chapter {
 
   pub fn new(w: usize, h: usize, fps: f32, mut rng: Rng) -> Chapter {
     let grain = (0..4).map(|_| Gray::from_vec(w, h, (0..w * h).map(|_| rng.below(22) as u8).collect())).collect();
-    Chapter { w, h, dt: 1.0 / fps, rng, n: 0, card: Gray::new(w, h), grain, dy: 0, t: None }
+    let hf = h as f32;
+    let title_f = Font::load((0.085 * hf).round(), &["Liberation Serif:bold", "DejaVu Serif:bold", "Noto Serif:bold"]);
+    let label_f = Font::load((0.04 * hf).round(), &["Liberation Serif", "DejaVu Serif", "Noto Serif"]);
+    Chapter { w, h, dt: 1.0 / fps, rng, n: 0, card: Gray::new(w, h), grain, dy: 0, t: None, title_f, label_f }
   }
 
   pub fn active(&self) -> bool {
@@ -62,24 +68,28 @@ impl Chapter {
     let line = &list[self.n % list.len()];
     self.n += 1;
     let (label, title) = line.split_once('|').map(|(a, b)| (a.trim(), b.trim())).unwrap_or(("", line.trim()));
-    self.card = Self::card(self.w, self.h, label, title);
+    self.card = self.card(label, title);
     self.dy = 0;
     self.t = Some(0.0);
   }
 
   /// The lettering on black: the label in small spaced-out capitals, the title under it,
-  /// the pair a little above the middle.
-  pub fn card(w: usize, h: usize, label: &str, title: &str) -> Gray {
+  /// the pair a little above the middle; both made smaller when they are too long.
+  fn card(&self, label: &str, title: &str) -> Gray {
+    let (w, h) = (self.w, self.h);
     let (wf, hf) = (w as f32, h as f32);
     let mut card = Gray::new(w, h);
-    let mut tf = Font::load((0.085 * hf).round(), &["Liberation Serif:bold", "DejaVu Serif:bold", "Noto Serif:bold"]);
+    let mut tf = self.title_f.sized(self.title_f.size);
     while tf.length(title) > 0.86 * wf && tf.size > 16.0 {
       tf = tf.sized((tf.size * 0.92).floor());
     }
-    let lf = Font::load((0.04 * hf).round(), &["Liberation Serif", "DejaVu Serif", "Noto Serif"]);
     let label: Vec<String> = label.to_uppercase().chars().map(String::from).collect();
-    let track = 0.2 * lf.size;
-    let lw = label.iter().map(|c| lf.length(c)).sum::<f32>() + track * label.len().saturating_sub(1) as f32;
+    let width = |f: &Font| label.iter().map(|c| f.length(c)).sum::<f32>() + 0.2 * f.size * label.len().saturating_sub(1) as f32;
+    let mut lf = self.label_f.sized(self.label_f.size);
+    while width(&lf) > 0.86 * wf && lf.size > 10.0 {
+      lf = lf.sized((lf.size * 0.92).floor());
+    }
+    let (track, lw) = (0.2 * lf.size, width(&lf));
     // heights of the ink (capitals), so that the pair sits where it looks centred
     let lb = lf.ink_bbox("KAPITOLA");
     let tb = tf.ink_bbox(title);
@@ -129,14 +139,22 @@ impl Chapter {
 /// coffee ring. MATRIX_CAM_PULP="TITLE|BLURB" (in ~/.config/matrix-cam/env) changes the
 /// texts. An on/off mode: Clear all switches it off.
 pub struct Pulp {
+  pub on: bool,
+  /// what makes the layers (back from its thread once they are made: the month changes)
+  maker: Option<Maker>,
+  /// the layers being made: ~250 ms at 720p, on a thread of their own, so that the first
+  /// switch-on does not stop the picture; the mode shows once they are there
+  making: Option<std::thread::JoinHandle<(Layers, Maker)>>,
+  layers: Option<Layers>,
+  frames: u32,
+}
+
+struct Maker {
   w: usize,
   h: usize,
   rng: Rng,
-  pub on: bool,
   title: String,
   blurb: String,
-  /// made the first time it is switched on (fonts, textures)
-  layers: Option<Layers>,
 }
 
 struct Layers {
@@ -150,6 +168,8 @@ struct Layers {
   /// where the ink has rubbed off (255: bare paper), the same in all three channels (so
   /// that the print runs straight along the rows)
   wear: Rgb,
+  /// the month on the masthead
+  month: usize,
 }
 
 impl Pulp {
@@ -170,34 +190,64 @@ impl Pulp {
     let env = std::env::var("MATRIX_CAM_PULP").unwrap_or_default();
     let text = if env.trim().is_empty() { Self::DEFAULT.to_string() } else { env.trim().to_string() };
     let (title, blurb) = text.split_once('|').unwrap_or((&text, ""));
-    Pulp { w, h, rng, on: false, title: title.trim().to_uppercase(), blurb: blurb.trim().to_uppercase(), layers: None }
+    let maker = Maker { w, h, rng, title: title.trim().to_uppercase(), blurb: blurb.trim().to_uppercase() };
+    Pulp { on: false, maker: Some(maker), making: None, layers: None, frames: 0 }
   }
 
+  /// On, and its layers made.
   pub fn active(&self) -> bool {
-    self.on
+    self.on && self.layers.is_some()
+  }
+
+  pub fn step(&mut self) {
+    if !self.on {
+      return;
+    }
+    if self.layers.is_none()
+      && self.making.is_none()
+      && let Some(mut m) = self.maker.take()
+    {
+      let spawned = std::thread::Builder::new().name("pulp".into()).spawn(move || {
+        let l = m.make();
+        (l, m)
+      });
+      match spawned {
+        Ok(j) => self.making = Some(j),
+        Err(e) => eprintln!("matrix-cam-rs: pulp cover: {e}"),
+      }
+    }
+    if self.making.as_ref().is_some_and(|j| j.is_finished()) {
+      let (l, m) = self.making.take().unwrap().join().expect("pulp layers");
+      (self.layers, self.maker) = (Some(l), Some(m));
+    }
+    // the month on the masthead, checked every half a minute (a cover left on over the 1st)
+    self.frames = self.frames.wrapping_add(1);
+    if self.frames % 900 == 0
+      && let (Some(l), Some(m)) = (self.layers.as_mut(), self.maker.as_ref())
+      && month_now() != l.month
+    {
+      l.art = Maker::sunburst(m.w, m.h);
+      l.month = m.masthead(&mut l.art);
+    }
   }
 
   /// The room behind you: the cover's art with the masthead.
   pub fn behind(&mut self, bg: &mut Rgb) {
-    let l = self.layers();
-    bg.px.copy_from_slice(&l.art.px);
-  }
-
-  fn layers(&mut self) -> &Layers {
-    if self.layers.is_none() {
-      self.layers = Some(self.make());
+    if let Some(l) = &self.layers {
+      bg.px.copy_from_slice(&l.art.px);
     }
-    self.layers.as_ref().unwrap()
   }
+}
 
+impl Maker {
   fn make(&mut self) -> Layers {
     let (w, h) = (self.w, self.h);
     let mut art = Self::sunburst(w, h);
-    self.masthead(&mut art);
+    let month = self.masthead(&mut art);
     let front = self.labels();
     let screen = Self::screens(w, h);
     let (paper, wear) = self.paper();
-    Layers { art, front, screen, paper, wear: wear.to_rgb() }
+    Layers { art, front, screen, paper, wear: wear.to_rgb(), month }
   }
 
   /// Rays from behind your head, yellow and orange, darkening to red-brown at the edges.
@@ -222,13 +272,14 @@ impl Pulp {
     art
   }
 
-  /// The red band at the top with the title, and the black strip under it with the issue.
-  fn masthead(&self, art: &mut Rgb) {
+  /// The red band at the top with the title, and the black strip under it with the issue;
+  /// the month written there.
+  fn masthead(&self, art: &mut Rgb) -> usize {
     let (w, h) = (self.w as f32, self.h as f32);
     let band = (0.19 * h).round();
-    art.fill_rect(0, 0, w as i32, band as i32, Self::RED);
+    art.fill_rect(0, 0, w as i32, band as i32, Pulp::RED);
     let strip = (0.235 * h).round();
-    art.fill_rect(0, band as i32, w as i32, strip as i32, Self::INK);
+    art.fill_rect(0, band as i32, w as i32, strip as i32, Pulp::INK);
     // the title: big, slanted, yellow with a black outline and a hard shadow, in the band
     // right of the price tag
     let base = Font::load((0.17 * h).round(), &["DejaVu Sans Condensed:bold:oblique", "DejaVu Sans:bold"]);
@@ -241,17 +292,19 @@ impl Pulp {
     let y = (band - (b[3] - b[1])) / 2.0 - b[1];
     let stroke = 2.max((f.size / 16.0) as usize);
     let sh = (0.012 * h).round();
-    text::text_stroked(art, x + sh, y + sh, &self.title, &f, Self::INK, stroke, Self::INK);
-    text::text_stroked(art, x, y, &self.title, &f, Self::YELLOW, stroke, Self::INK);
+    text::text_stroked(art, x + sh, y + sh, &self.title, &f, Pulp::INK, stroke, Pulp::INK);
+    text::text_stroked(art, x, y, &self.title, &f, Pulp::YELLOW, stroke, Pulp::INK);
     // the issue line
     let small = Font::load((0.03 * h).round(), &["DejaVu Sans Condensed:bold", "DejaVu Sans:bold"]);
-    let month = MONTHS[month_now()];
+    let month_i = month_now();
+    let month = MONTHS[month_i];
     let mid = "★ NAPÍNAVÉ PŘÍBĚHY ZE SPRINTŮ A PORAD ★";
     let sb = small.ink_bbox("Č. 42");
     let ty = band + ((strip - band) - (sb[3] - sb[1])) / 2.0 - sb[1];
-    text::text(art, 0.19 * w, ty, "Č. 42", &small, Self::CREAM);
-    text::text(art, 0.19 * w + (0.78 * w - small.length(mid)) / 2.0, ty, mid, &small, Self::CREAM);
-    text::text(art, 0.97 * w - small.length(month), ty, month, &small, Self::CREAM);
+    text::text(art, 0.19 * w, ty, "Č. 42", &small, Pulp::CREAM);
+    text::text(art, 0.19 * w + (0.78 * w - small.length(mid)) / 2.0, ty, mid, &small, Pulp::CREAM);
+    text::text(art, 0.97 * w - small.length(month), ty, month, &small, Pulp::CREAM);
+    month_i
   }
 
   /// The price tag (top left, over the band's edge) and the blurb (bottom left, tilted).
@@ -263,12 +316,12 @@ impl Pulp {
     let n = (2.0 * r + 4.0) as usize;
     let mut tag = Rgba::new(n, n);
     let c = n as f32 / 2.0;
-    draw::ellipse(&mut tag, [c - r, c - r, c + r, c + r], [Self::INK[0], Self::INK[1], Self::INK[2], 255]);
+    draw::ellipse(&mut tag, [c - r, c - r, c + r, c + r], [Pulp::INK[0], Pulp::INK[1], Pulp::INK[2], 255]);
     let ri = r - (0.006 * h).max(3.0);
-    draw::ellipse(&mut tag, [c - ri, c - ri, c + ri, c + ri], [Self::YELLOW[0], Self::YELLOW[1], Self::YELLOW[2], 255]);
+    draw::ellipse(&mut tag, [c - ri, c - ri, c + ri, c + ri], [Pulp::YELLOW[0], Pulp::YELLOW[1], Pulp::YELLOW[2], 255]);
     let f = Font::load((0.075 * h).round(), &["DejaVu Sans Condensed:bold", "DejaVu Sans:bold"]);
     let b = f.ink_bbox("10¢");
-    text::text(&mut tag, c - (b[0] + b[2]) / 2.0, c - (b[1] + b[3]) / 2.0, "10¢", &f, [Self::INK[0], Self::INK[1], Self::INK[2], 255]);
+    text::text(&mut tag, c - (b[0] + b[2]) / 2.0, c - (b[1] + b[3]) / 2.0, "10¢", &f, [Pulp::INK[0], Pulp::INK[1], Pulp::INK[2], 255]);
     let tag = tag.rotate_expand(12.0);
     let (tx, ty) = (0.085 * w, 0.215 * h);
     out.push((tag.clone(), (tx - tag.w as f32 / 2.0) as i32, (ty - tag.h as f32 / 2.0) as i32));
@@ -283,10 +336,10 @@ impl Pulp {
       let (px, py) = (0.4 * f.size, 0.3 * f.size);
       let (bw, bh) = ((b[2] - b[0] + 2.0 * px).ceil() as usize, (b[3] - b[1] + 2.0 * py).ceil() as usize);
       let mut boxed = Rgba::new(bw, bh);
-      let ink = [Self::INK[0], Self::INK[1], Self::INK[2], 255];
+      let ink = [Pulp::INK[0], Pulp::INK[1], Pulp::INK[2], 255];
       boxed.fill(ink);
       let fr = (0.005 * h).max(3.0);
-      draw::rectangle(&mut boxed, [fr, fr, bw as f32 - fr, bh as f32 - fr], [Self::YELLOW[0], Self::YELLOW[1], Self::YELLOW[2], 255]);
+      draw::rectangle(&mut boxed, [fr, fr, bw as f32 - fr, bh as f32 - fr], [Pulp::YELLOW[0], Pulp::YELLOW[1], Pulp::YELLOW[2], 255]);
       text::text(&mut boxed, px - b[0], py - b[1], &self.blurb, &f, ink);
       let boxed = boxed.rotate_expand(4.0);
       let (x, y) = (0.035 * w, h - boxed.h as f32 - 0.055 * h);
@@ -301,7 +354,7 @@ impl Pulp {
   fn screens(w: usize, h: usize) -> Rgb {
     let p = (h as f32 / 120.0).round().max(4.0); // the dot pitch, px
     let mut screen = Rgb::new(w, h);
-    for (c, deg) in Self::ANGLES.iter().enumerate() {
+    for (c, deg) in Pulp::ANGLES.iter().enumerate() {
       let (s, co) = deg.to_radians().sin_cos();
       let mut f = vec![0f32; w * h];
       for y in 0..h {
@@ -384,11 +437,13 @@ impl Pulp {
     (paper, wear)
   }
 
+}
+
+impl Pulp {
   /// The print: the labels in front, then inks, halftone, paper and wear over the picture.
   pub fn render(&mut self, img: &mut Rgb) {
-    let (w, h) = (self.w, self.h);
-    self.layers();
-    let l = self.layers.as_ref().unwrap();
+    let Some(l) = &self.layers else { return };
+    let (w, h) = (img.w, img.h);
     for (lab, x, y) in &l.front {
       img.alpha_composite(lab, *x, *y);
     }
@@ -464,6 +519,10 @@ mod tests {
     // pulp cover
     let mut p = Pulp::new(w, h, Rng::new(3));
     p.on = true;
+    while !p.active() {
+      p.step();
+      std::thread::sleep(std::time::Duration::from_millis(10));
+    }
     let mut bg = sc.img.clone();
     p.behind(&mut bg);
     bg.composite(&sc.img, &sc.person);

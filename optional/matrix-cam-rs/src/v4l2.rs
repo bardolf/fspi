@@ -11,7 +11,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
@@ -285,19 +285,36 @@ impl Camera {
 
   /// Waits for the next frame and hands its JPEG to f; None for a frame the driver marks
   /// broken. A camera that stops without an error is lost after 2 s, not waited for forever.
+  /// A wake-up without a frame (poll interrupted by a signal, DQBUF finding no buffer done
+  /// on the non-blocking device) just waits on.
   pub fn frame<R>(&mut self, f: impl FnOnce(&[u8]) -> R) -> Result<Option<R>> {
     let fd = self.file.as_raw_fd();
-    let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-    // SAFETY: one valid pollfd
-    match unsafe { libc::poll(&mut pfd, 1, 2000) } {
-      0 => bail!("no frame for 2 s"),
-      n if n < 0 => return Err(io::Error::last_os_error().into()),
-      _ => {}
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut b: Buffer;
+    loop {
+      let left = deadline.saturating_duration_since(Instant::now());
+      let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+      // SAFETY: one valid pollfd
+      match unsafe { libc::poll(&mut pfd, 1, left.as_millis() as libc::c_int) } {
+        0 => bail!("no frame for 2 s"),
+        n if n < 0 => {
+          let e = io::Error::last_os_error();
+          if e.kind() == io::ErrorKind::Interrupted {
+            continue;
+          }
+          return Err(e.into());
+        }
+        _ => {}
+      }
+      b = zero();
+      b.type_ = BUF_CAPTURE;
+      b.memory = MEMORY_MMAP;
+      match xioctl(fd, VIDIOC_DQBUF, &mut b) {
+        Ok(_) => break,
+        Err(e) if e.raw_os_error() == Some(libc::EAGAIN) => continue,
+        Err(e) => return Err(anyhow::Error::from(e).context("VIDIOC_DQBUF")),
+      }
     }
-    let mut b: Buffer = zero();
-    b.type_ = BUF_CAPTURE;
-    b.memory = MEMORY_MMAP;
-    xioctl(fd, VIDIOC_DQBUF, &mut b).context("VIDIOC_DQBUF")?;
     let (ptr, len) = self.maps[b.index as usize];
     let r = (b.flags & BUF_FLAG_ERROR == 0).then(|| {
       // SAFETY: the buffer is dequeued, so the driver does not write it until the QBUF below

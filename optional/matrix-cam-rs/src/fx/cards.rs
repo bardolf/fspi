@@ -929,6 +929,9 @@ impl Away {
     let target = if self.on { 1.0 } else { 0.0 };
     let rate = self.dt / Self::FADE;
     self.level += (target - self.level).clamp(-rate, rate);
+    if !self.on && self.level == 0.0 {
+      self.t = 0.0; // (a clock left running for days would lose its fractions)
+    }
   }
 
   /// The card over img (blended in while it fades), in place.

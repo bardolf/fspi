@@ -147,8 +147,14 @@ fn parse_args() -> Result<Args> {
       _ => bail!("unknown option {k}\n{USAGE}"),
     }
   }
-  if a.w % 4 != 0 || a.h % 4 != 0 {
-    bail!("--size must be a multiple of 4 both ways");
+  if a.w % 4 != 0 || a.h % 4 != 0 || a.w < 160 || a.h < 120 {
+    bail!("--size must be a multiple of 4 both ways, at least 160x120");
+  }
+  if !(1..=120).contains(&a.fps) {
+    bail!("--fps must be 1 to 120");
+  }
+  if !(6..=a.h.min(a.w) / 8).contains(&a.font_size) {
+    bail!("--font-size must be 6 to {} at this size", a.h.min(a.w) / 8);
   }
   Ok(a)
 }
@@ -225,15 +231,17 @@ impl Source {
     Ok(Source::Camera(v4l2::Camera::open(input, w as u32, h as u32, fps)?))
   }
 
-  /// The next frame into rgb; Ok(false) for a broken frame (skip it).
-  fn next(&mut self, rgb: &mut canvas::Rgb, fps: u32, t0: &mut Instant) -> Result<bool> {
+  /// The next frame into rgb (or, with decode false, the next frame taken and dropped,
+  /// so that the camera's queue does not age); Ok(Some(why)) for a broken frame (skip it).
+  fn next(&mut self, rgb: &mut canvas::Rgb, fps: u32, t0: &mut Instant, decode: bool) -> Result<Option<String>> {
     match self {
       Source::Camera(cam) => match cam.frame(|jpeg| {
         *t0 = Instant::now(); // after the wait for the frame: decoding, not waiting
-        img::decode_mjpeg(jpeg, &mut rgb.px, rgb.w, rgb.h)
+        if decode { img::decode_mjpeg(jpeg, &mut rgb.px, rgb.w, rgb.h) } else { Ok(()) }
       })? {
-        Some(Ok(())) => Ok(true),
-        _ => Ok(false),
+        Some(Ok(())) => Ok(None),
+        Some(Err(e)) => Ok(Some(format!("{e:#}"))),
+        None => Ok(Some("the driver marked it broken".into())),
       },
       Source::Still(img, start, n) => {
         // paced like a camera, so that time-based things (live backgrounds) behave
@@ -243,8 +251,10 @@ impl Source {
           std::thread::sleep(wait);
         }
         *t0 = Instant::now();
-        rgb.px.copy_from_slice(&img.px);
-        Ok(true)
+        if decode {
+          rgb.px.copy_from_slice(&img.px);
+        }
+        Ok(None)
       }
     }
   }
@@ -312,6 +322,8 @@ fn ms(t: Instant) -> f64 {
 struct Gate {
   viewers: Option<Arc<v4l2::Viewers>>,
   nread: AtomicU64,
+  /// frames the reader has handed over that the main thread has not taken yet
+  queued: AtomicU64,
 }
 
 impl Gate {
@@ -344,6 +356,9 @@ fn reader(
   let mut times = Times::default();
   let mut t_report = Instant::now();
   let mut failing = false;
+  // a frame taken from the pool and not handed over (a broken or dropped camera frame)
+  let mut spare: Option<Frame> = None;
+  let mut broken = 0u64;
   loop {
     while !gate.wanted() && !quitting() {
       std::thread::sleep(Duration::from_millis(50));
@@ -360,7 +375,7 @@ fn reader(
         if !gate.wanted() || quitting() {
           break None;
         }
-        let mut fr = pool.try_recv().unwrap_or_else(|_| Frame {
+        let mut fr = spare.take().or_else(|| pool.try_recv().ok()).unwrap_or_else(|| Frame {
           rgb: canvas::Rgb::new(w, h),
           mask: vec![0; seg::MW * seg::MH],
           bg: vec![0; bw * bh * 3],
@@ -368,9 +383,26 @@ fn reader(
           face: None,
         });
         let mut t0 = Instant::now();
-        match src.next(&mut fr.rgb, args.fps, &mut t0) {
-          Ok(true) => {}
-          Ok(false) => continue, // a broken frame from the camera: skip it
+        // The main thread is behind (both slots of the channel full): this frame is taken
+        // from the camera and dropped, without the work on it, so that what gets through is
+        // always a fresh frame rather than one from the camera's queue of old ones.
+        let behind = gate.queued.load(Ordering::Relaxed) >= 2;
+        match src.next(&mut fr.rgb, args.fps, &mut t0, !behind) {
+          Ok(None) if behind => {
+            spare = Some(fr);
+            continue;
+          }
+          Ok(None) => {}
+          Ok(Some(why)) => {
+            // a broken frame from the camera: skipped, and said (a camera that sends only
+            // such frames would otherwise fail without a word)
+            broken += 1;
+            if broken == 1 || broken % 300 == 0 {
+              eprintln!("matrix-cam-rs: broken frame from {} ({why}); {broken} so far", input.display());
+            }
+            spare = Some(fr);
+            continue;
+          }
           Err(e) => break Some(e),
         }
         if args.mirror && matches!(src, Source::Camera(_)) {
@@ -402,6 +434,7 @@ fn reader(
         }
         times.add([(t1 - t0).as_secs_f64() * 1e3, (t2 - t1).as_secs_f64() * 1e3, (t3 - t2).as_secs_f64() * 1e3, ms(t3)]);
         gate.nread.fetch_add(1, Ordering::Relaxed);
+        gate.queued.fetch_add(1, Ordering::Relaxed);
         if tx.send(Msg::Frame(fr)).is_err() {
           return;
         }
@@ -488,7 +521,7 @@ fn run(args: Args) -> Result<()> {
     lib.display(),
     if viewers.is_some() { ", camera only while an app reads it" } else { "" }
   );
-  let gate = Arc::new(Gate { viewers, nread: AtomicU64::new(0) });
+  let gate = Arc::new(Gate { viewers, nread: AtomicU64::new(0), queued: AtomicU64::new(0) });
 
   // SAFETY: the handler only stores to an atomic
   unsafe {
@@ -505,6 +538,16 @@ fn run(args: Args) -> Result<()> {
     .and_then(|()| control::write_menu(&menu, &fx.modes, &fx.hidden));
   if let Err(e) = control_ok {
     eprintln!("matrix-cam-rs: no runtime control ({e}); the menu will not reach this instance");
+  }
+  // A panic aborts the process (Cargo.toml): a thread that died must not leave the other
+  // one running without a picture or a menu. The control files go with it.
+  {
+    let (pidf, fifo, menu) = (pidf.clone(), fifo.clone(), menu.clone());
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+      default(info);
+      remove_control_files(&pidf, &fifo, &menu);
+    }));
   }
   let apply_commands = |fx: &mut pipeline::Effects, script: Option<u64>| -> bool {
     let (mut ran, mut changed) = (false, false);
@@ -543,6 +586,7 @@ fn run(args: Args) -> Result<()> {
       let wait = if watched { Duration::from_secs(1) / args.fps } else { Duration::from_millis(500) };
       match rx.recv_timeout(wait) {
         Ok(Msg::Frame(mut fr)) => {
+          gate.queued.fetch_sub(1, Ordering::Relaxed);
           idle = false;
           n += 1;
           let t0 = Instant::now();
@@ -580,17 +624,15 @@ fn run(args: Args) -> Result<()> {
         Err(RecvTimeoutError::Timeout) => {
           // no camera frame: off (nobody watching), (re)starting, or lost
           let ran = apply_commands(&mut fx, None); // the menu works meanwhile too
+          // Nothing carries over into the next call, maybe hours later: neither what was
+          // still running when the last app left (frozen since; déjà vu's frames included),
+          // nor a stamp or fireworks picked from the menu meanwhile, which nobody saw.
+          // Modes stay on.
           if !watched && !idle {
             fx.idle(); // no webcam stream for nobody; the next frame brings it back
-            idle = true;
-          }
-          if idle && ran {
-            // Nothing carries over into the next call, maybe hours later: neither what was
-            // still running when the last app left (frozen since), nor a stamp or fireworks
-            // picked from the menu meanwhile, which nobody saw. Modes stay on.
             fx.stop_effects();
-          }
-          if !watched && n > 0 && !idle {
+            idle = true;
+          } else if idle && ran {
             fx.stop_effects();
           }
           // black frames meanwhile: twice a second while nobody watches, at the full rate
@@ -613,6 +655,7 @@ fn run(args: Args) -> Result<()> {
     }
     if !reading.is_finished() {
       eprintln!("matrix-cam-rs: the camera reader did not stop");
+      remove_control_files(&pidf, &fifo, &menu);
       std::process::exit(1);
     }
     out
@@ -621,12 +664,17 @@ fn run(args: Args) -> Result<()> {
   if let Out::Y4m(f) = &mut sink {
     let _ = f.flush();
   }
-  if std::fs::read_to_string(&pidf).is_ok_and(|p| p.trim() == std::process::id().to_string()) {
-    for f in [&fifo, &menu, &pidf] {
+  remove_control_files(&pidf, &fifo, &menu);
+  result
+}
+
+/// The PID file, the command FIFO and the menu file gone, if the PID file is ours.
+fn remove_control_files(pidf: &Path, fifo: &Path, menu: &Path) {
+  if std::fs::read_to_string(pidf).is_ok_and(|p| p.trim() == std::process::id().to_string()) {
+    for f in [fifo, menu, pidf] {
       let _ = std::fs::remove_file(f);
     }
   }
-  result
 }
 
 fn main() {

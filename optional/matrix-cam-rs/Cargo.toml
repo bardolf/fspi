@@ -16,3 +16,6 @@ zune-jpeg = "0.5.15"
 opt-level = 3
 lto = "thin"
 codegen-units = 1
+# a panic in either thread ends the process (the hook in main removes the control files):
+# unwinding one thread left the other waiting forever, the service "active" with no picture
+panic = "abort"

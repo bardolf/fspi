@@ -283,6 +283,7 @@ impl Effects {
     self.holo.step();
     self.chapter.step();
     self.pulp.on = self.on("pulp");
+    self.pulp.step();
     self.bush.on = self.on("bush");
     self.bush.step();
 
@@ -403,7 +404,7 @@ impl Effects {
     }
     if self.bush.active() {
       // the hedge instead of the room, you backing into it
-      self.bush.render(img, raw.as_ref().unwrap(), &person, head);
+      self.bush.render(img, raw.as_ref().unwrap(), &person, head, if fx { tint_k } else { 0.0 });
     }
     if self.holo.active() {
       // you as light, the room dark
@@ -414,7 +415,9 @@ impl Effects {
       self.ship.render(img, raw.as_ref().unwrap(), Some(&person));
     }
     if self.witness.active() {
-      self.witness.render(img, head);
+      // not on a box the detector has lost: the face may have moved out of it since
+      let at = if self.track.fresh() { head } else { self.track.guess(Some(&person)) };
+      self.witness.render(img, at);
     }
     if self.wfw.active() {
       // the word in front of the person

@@ -158,8 +158,9 @@ pub fn line<const CH: usize>(img: &mut Image<CH>, a: (f32, f32), b: (f32, f32), 
 pub fn line_round<const CH: usize>(img: &mut Image<CH>, a: (f32, f32), b: (f32, f32), c: [u8; CH], width: f32) {
   line(img, a, b, c, width);
   if width > 2.0 {
-    disc(img, a.0 + 0.5, a.1 + 0.5, width / 2.0, c);
-    disc(img, b.0 + 0.5, b.1 + 0.5, width / 2.0, c);
+    // (disc takes pixel coordinates, the box of ellipse, not pixel centres like line)
+    disc(img, a.0, a.1, width / 2.0, c);
+    disc(img, b.0, b.1, width / 2.0, c);
   }
 }
 

@@ -93,29 +93,53 @@ pub struct FaceTrack {
   h: usize,
   /// the smoothed face box
   pub face: Option<[f32; 4]>,
+  /// frames since the detector last found the face
+  missed: u32,
 }
 
 impl FaceTrack {
   const FOLLOW: f32 = 0.35;
+  /// frames without the face after which its box is forgotten (half a second at 30 fps;
+  /// the detector runs on every third frame unless an effect on the face wants each)
+  const FORGET: u32 = 15;
 
   pub fn new(w: usize, h: usize) -> FaceTrack {
-    FaceTrack { w, h, face: None }
+    FaceTrack { w, h, face: None, missed: 0 }
   }
 
+  /// This frame's detection (None also when the detector did not run on it).
   pub fn update(&mut self, face: Option<[f32; 4]>) {
-    let Some(f) = face else { return };
+    let Some(f) = face else {
+      self.missed = self.missed.saturating_add(1);
+      if self.missed > Self::FORGET {
+        self.face = None; // you moved on without it: the mask knows better now
+      }
+      return;
+    };
+    self.missed = 0;
     self.face = Some(match self.face {
       None => f,
       Some(b) => std::array::from_fn(|i| b[i] + Self::FOLLOW * (f[i] - b[i])),
     });
   }
 
-  /// The head: from the face box, or while none has been seen a guess from the top of the
+  /// Whether the box comes from a detection a moment ago (with the detector on every
+  /// frame): what must not lag behind the face, the secret witness, uses the guess else.
+  pub fn fresh(&self) -> bool {
+    self.face.is_some() && self.missed <= 2
+  }
+
+  /// The head: from the face box, or while there is none a guess from the top of the
   /// person mask (or the middle of the frame).
   pub fn head(&self, person: Option<&Gray>) -> Head {
     if let Some([x1, y1, x2, y2]) = self.face {
       return Head { cx: (x1 + x2) / 2.0, top: y1 - 0.55 * (y2 - y1), fw: x2 - x1, fh: y2 - y1 };
     }
+    self.guess(person)
+  }
+
+  /// The head guessed from the top of the person mask (or the middle of the frame).
+  pub fn guess(&self, person: Option<&Gray>) -> Head {
     let (w, h) = (self.w as f32, self.h as f32);
     if let Some(p) = person {
       let m = p.reduce(8);

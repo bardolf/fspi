@@ -11,7 +11,7 @@ use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -1254,25 +1254,43 @@ impl Drop for LiveBackground {
   }
 }
 
-/// A source's worker thread: frames into the feed until the source is switched off.
+/// A source's worker thread: frames into the feed until the source is switched off. When
+/// the stream fails or drops it tries again, after 10 s, and after each failure in a row
+/// twice as long (up to 5 min), so that a stream that is gone does not run yt-dlp every
+/// few seconds for as long as the mode is on.
 fn run_feed(feed: &Feed, id: &str, url: &str, search: Option<&str>, w: usize, h: usize) {
+  const RETRY: Duration = Duration::from_secs(10);
+  const MAX: Duration = Duration::from_secs(300);
   let procs = &feed.procs;
+  // the video the search found when the address in LIVE_BACKGROUNDS no longer worked
+  let mut found: Option<String> = None;
+  let mut pause = RETRY;
   while !procs.stopped() {
-    let r = stream(procs, url, search).and_then(|addr| play(feed, &addr, w, h));
-    if let Err(e) = r
-      && !procs.stopped()
-    {
-      eprintln!("matrix-cam: live background {id}: {e}");
+    let r = stream(procs, url, search, &mut found).and_then(|addr| play(feed, &addr, w, h));
+    feed.got.store(false, Ordering::Release); // the badge: connecting again
+    match r {
+      Ok(true) => pause = RETRY, // it played: a drop, try again soon
+      Ok(false) => pause = (pause * 2).min(MAX),
+      Err(e) => {
+        if !procs.stopped() {
+          eprintln!("matrix-cam: live background {id}: {e} (again in {} s)", pause.as_secs());
+        }
+        pause = (pause * 2).min(MAX);
+      }
     }
-    if procs.wait(Duration::from_secs(10)) {
-      return; // the stream dropped or failed: try again in a while
+    if procs.wait(pause) {
+      return;
     }
   }
 }
 
 /// ffmpeg decoding the stream into raw frames, 10 a second, scaled and cropped to the
-/// picture, each handed to the feed; returns when the stream ends or the source is off.
-fn play(feed: &Feed, addr: &str, w: usize, h: usize) -> Result<(), String> {
+/// picture, each handed to the feed; returns when the stream ends, stalls or the source is
+/// off: Ok(whether frames came).
+fn play(feed: &Feed, addr: &str, w: usize, h: usize) -> Result<bool, String> {
+  // No frame for this long and ffmpeg is killed: a connection that dies without an error
+  // (a network change, a resume from suspend) would otherwise hold the last frame for good.
+  const STALL: Duration = Duration::from_secs(30);
   let vf = format!("fps={},scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}", LiveBackground::FPS);
   // -re: frames at the stream's own pace, not each HLS segment decoded in one burst
   // (a jumpy background and CPU spikes) followed by a wait for the next one
@@ -1280,17 +1298,40 @@ fn play(feed: &Feed, addr: &str, w: usize, h: usize) -> Result<(), String> {
   cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-re", "-i", addr, "-an", "-vf", &vf]);
   cmd.args(["-f", "rawvideo", "-pix_fmt", "rgb24", "-"]).stdin(Stdio::null()).stdout(Stdio::piped());
   let mut child = feed.procs.spawn(&mut cmd)?;
-  if let Some(mut out) = child.stdout.take() {
-    let mut buf = Rgb::new(w, h);
-    while out.read_exact(&mut buf.px).is_ok() && feed.keep(&mut buf) {}
-  }
+  let out = child.stdout.take();
+  let t0 = Instant::now();
+  let last = AtomicU64::new(0); // ms after t0 of the latest frame (or the start)
+  let (done, got) = (AtomicBool::new(false), AtomicBool::new(false));
+  std::thread::scope(|s| {
+    s.spawn(|| {
+      while !done.load(Ordering::Acquire) {
+        if feed.procs.wait(Duration::from_secs(1)) {
+          return; // switched off: killed by stop()
+        }
+        let since = t0.elapsed().saturating_sub(Duration::from_millis(last.load(Ordering::Acquire)));
+        if since >= STALL {
+          eprintln!("matrix-cam: live background: no frame for {} s, reconnecting", since.as_secs());
+          feed.procs.kill(&child);
+          return;
+        }
+      }
+    });
+    if let Some(mut out) = out {
+      let mut buf = Rgb::new(w, h);
+      while out.read_exact(&mut buf.px).is_ok() && feed.keep(&mut buf) {
+        last.store(t0.elapsed().as_millis() as u64, Ordering::Release);
+        got.store(true, Ordering::Relaxed);
+      }
+    }
+    done.store(true, Ordering::Release);
+  });
   feed.procs.kill(&child);
-  feed.procs.reap(&mut child, None).map(|_| ())
+  feed.procs.reap(&mut child, None).map(|_| got.load(Ordering::Relaxed))
 }
 
-/// The HLS address of a YouTube live stream; if the video is gone, the first live result
-/// of the search.
-fn stream(procs: &Procs, url: &str, search: Option<&str>) -> Result<String, String> {
+/// The HLS address of a YouTube live stream: of the video the search found last time, if
+/// there is one; of url; else of the first live result of the search (remembered in found).
+fn stream(procs: &Procs, url: &str, search: Option<&str>, found: &mut Option<String>) -> Result<String, String> {
   let hls = |u: &str| {
     let mut cmd = Command::new("yt-dlp");
     cmd.args(["-q", "--no-warnings", "-g", "-f", "bv*[height<=480]/b", u]);
@@ -1300,15 +1341,24 @@ fn stream(procs: &Procs, url: &str, search: Option<&str>) -> Result<String, Stri
       _ => Err(err.trim().lines().last().unwrap_or("no stream").to_string()),
     }
   };
+  if let Some(f) = found.as_deref() {
+    match hls(f) {
+      Ok(a) => return Ok(a),
+      Err(_) => *found = None, // gone too: start over
+    }
+  }
   hls(url).or_else(|e| {
     let Some(search) = search else { return Err(e) };
     let mut cmd = Command::new("yt-dlp");
     cmd.args(["--no-warnings", "--flat-playlist", "--print", "%(id)s %(live_status)s", search]);
-    let (_, found, _) = procs.run(cmd, Duration::from_secs(60))?;
-    for line in String::from_utf8_lossy(&found).split('\n') {
+    let (_, list, _) = procs.run(cmd, Duration::from_secs(60))?;
+    for line in String::from_utf8_lossy(&list).split('\n') {
       let (vid, status) = line.split_once(' ').unwrap_or((line, ""));
       if status.trim() == "is_live" {
-        return hls(&format!("https://www.youtube.com/watch?v={vid}"));
+        let video = format!("https://www.youtube.com/watch?v={vid}");
+        let a = hls(&video)?;
+        *found = Some(video);
+        return Ok(a);
       }
     }
     Err(e)
