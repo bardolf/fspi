@@ -12,7 +12,8 @@ memory.
 All the effects of the Python filter (src/fx, one struct per Python class, with the
 same constants, timing and drawing), plus the ones added since, which only this filter
 has (src/fx/pulp.rs: the chapter title card 34, the pulp
-magazine cover mode 32; src/fx/bush.rs: backing into the bushes, mode 35). `matrix-cam menu|fx|clear` and the rofi menu on
+magazine cover mode 32; src/fx/bush.rs: backing into the bushes, mode 35;
+src/fx/clock.rs: a split-flap clock on the wall, mode 36). `matrix-cam menu|fx|clear` and the rofi menu on
 `$mod+Shift+m` drive it through files in `$XDG_RUNTIME_DIR` (src/control.rs). The
 camera runs only while an app reads the device (v4l2loopback's client usage event +
 5 s, black frames at 2 fps meanwhile).
@@ -60,8 +61,9 @@ at the frame rate), `-o out.y4m` (a video file), `--frames N` and
   world (news ticker, live backgrounds via yt-dlp + ffmpeg, on fire), space
   (hyperspace, opening titles, hologram), and the ones added after the port: pulp
   (chapter card, pulp cover: halftone screens at three angles, plates out
-  of register, paper, wear) and bush (a hedge drawn leaf by leaf, its front leaves
-  closing over you in the order of their distance from your face). `src/pipeline.rs` calls them in the Python main()'s order, the Rust-only
+  of register, paper, wear), bush (a hedge drawn leaf by leaf, its front leaves
+  closing over you in the order of their distance from your face) and clock (split
+  flaps folding in two halves, rolling in to the time when switched on). `src/pipeline.rs` calls them in the Python main()'s order, the Rust-only
   ones where they fit in it. Déjà vu keeps its 1.5 s as I420 (~62 MB at 720p).
 - **Rain** (`src/rain.rs`): a 1:1 port of the Python state machine; the glyph atlas
   is rendered with `ab_glyph` from the same Noto Sans Mono CJK font (Medium).
@@ -112,4 +114,5 @@ the same 720p scene (ms per frame, Rust vs Python, as the ports measured them): 
 on fire 4.5 vs 12.9, BRB 6.6 vs 9.5, hologram 6.3 vs ~8. The Rust-only ones, whole
 effects stage: pulp cover 8.8 (5.3 of it the print), chapter card 3.4,
 into the bushes 6 while you move and 1-2 hidden (the hedge is drawn once, ~35 ms, the
-first time it is switched on).
+first time it is switched on, on a thread of its own), flip clock 2.3 (0.4 of it the
+clock, the rest the room it hangs in).

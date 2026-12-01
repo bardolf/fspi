@@ -5,7 +5,7 @@
 //!   matrix-cam.cmd   FIFO; every line written to it is an effect id from MENU
 //!   matrix-cam.menu  MENU as TSV with which modes are on, for the rofi menu
 //! MENU is the Python filter's, entry for entry (ids, numbers, kinds, labels, keywords), plus
-//! the effects added since it was frozen (fx::pulp, fx::bush).
+//! the effects added since it was frozen (fx::pulp, fx::bush, fx::clock).
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
@@ -80,6 +80,7 @@ pub const MENU: &[(&str, &str, Kind, &str, &str, &str)] = &[
   ("holo", "33", Mode, "💠", "Hologram", "hologram projekce modrý přenos star wars hvězdné války"),
   ("chapter", "34", Once, "🎬", "Chapter title card", "kapitola titulek předěl střih deploy pátek pulp fiction tarantino"),
   ("bush", "35", Mode, "🌳", "Into the bushes", "keře křoví keř živý plot schovat zmizet couvat nejsem tu pryč homer simpsons meme"),
+  ("clock", "36", Mode, "🕰️", "Flip clock on the wall", "hodiny čas překlápěcí lamely flip clock nádraží zeď roh mechanické"),
 ];
 
 pub fn kind(id: &str) -> Option<Kind> {

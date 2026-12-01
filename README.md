@@ -225,8 +225,8 @@ helpers). Conventions and code style are documented in `AGENTS.md`.
   why in `optional/matrix-cam-rs/README.md`), so the Python filter is frozen in
   `optional/matrix-cam/python/` and no longer installed. New effects go to Rust
   alone: chapter title cards, a pulp magazine cover mode (halftone print on
-  yellowed paper), and backing slowly into a hedge until its leaves close over you
-  (on/off: off brings you back).
+  yellowed paper), backing slowly into a hedge until its leaves close over you
+  (on/off: off brings you back), and a split-flap clock on the wall behind you.
 - **RustDesk**: `steps/19b_rustdesk.sh` installs the upstream RPM but keeps the
   machine outgoing-only — it disables `rustdesk.service` from boot and sets
   RustDesk's own `stop-service` flag, so just opening the GUI does not register

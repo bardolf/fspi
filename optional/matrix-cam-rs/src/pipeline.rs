@@ -10,6 +10,7 @@ use crate::face::{FaceTrack, Head};
 use crate::fx::cards::{Away, Caption, CodeState, CodeVision, DejaVu, NameTag, STAMPS, Shades, Stamp};
 use crate::fx::particles::{Confetti, Fireworks, MindBlown, WORDS, WordFireworks};
 use crate::fx::bush::Bush;
+use crate::fx::clock::FlipClock;
 use crate::fx::people::{Clones, Hallelujah, Privacy, ShipComputer, VHS, Winter, Witness};
 use crate::fx::pulp::{Chapter, Pulp};
 use crate::fx::space::{Crawl, Hologram, Hyperspace};
@@ -70,6 +71,7 @@ pub struct Effects {
   chapter: Chapter,
   pulp: Pulp,
   bush: Bush,
+  clock: FlipClock,
 }
 
 impl Effects {
@@ -126,6 +128,7 @@ impl Effects {
       chapter: Chapter::new(w, h, fps, rng.fork()),
       pulp: Pulp::new(w, h, rng.fork()),
       bush: Bush::new(w, h, fps, rng.fork()),
+      clock: FlipClock::new(w, h, fps, rng.fork()),
     })
   }
 
@@ -286,6 +289,8 @@ impl Effects {
     self.pulp.step();
     self.bush.on = self.on("bush");
     self.bush.step();
+    self.clock.on = self.on("clock");
+    self.clock.step();
 
     let live_id = LIVE_BACKGROUNDS.iter().map(|b| b.0).find(|id| self.on(id));
     self.live.set(live_id);
@@ -301,7 +306,7 @@ impl Effects {
       || self.halo.active()
       || self.winter.active()
       || self.clones.active()
-      || self.onfire.active() || has_live || self.hyper.active() || self.crawl.active() || self.pulp.active() || (fx && self.rain_behind);
+      || self.onfire.active() || has_live || self.hyper.active() || self.crawl.active() || self.pulp.active() || self.clock.active() || (fx && self.rain_behind);
     let blur = inp.bg.filter(|_| self.on("blur"));
     let any = self.code.active()
       || self.fw.active()
@@ -329,7 +334,8 @@ impl Effects {
       || self.holo.active()
       || self.chapter.active()
       || self.pulp.active()
-      || self.bush.active();
+      || self.bush.active()
+      || self.clock.active();
     if !(fx || blur.is_some() || behind || any) {
       return;
     }
@@ -370,6 +376,10 @@ impl Effects {
       if self.pulp.active() {
         // the cover's art instead of the room (the rest is drawn over it)
         self.pulp.behind(&mut bg);
+      }
+      if self.clock.active() {
+        // on the wall, behind you
+        self.clock.render(&mut bg);
       }
       if fx && self.rain_behind {
         self.ren.overlay(&mut bg.px, &self.st);

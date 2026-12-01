@@ -6,6 +6,7 @@
 
 pub mod bush;
 pub mod cards;
+pub mod clock;
 pub mod particles;
 pub mod people;
 pub mod pulp;
