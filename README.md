@@ -207,10 +207,12 @@ helpers). Conventions and code style are documented in `AGENTS.md`.
   your head, a Matrix-style name tag, delayed clones of you, a pixelated secret
   witness, a news ticker with the weather in Prague and Brno and CETIN / PPF
   press release headlines, meme-inspired pixel shades, a room on fire with "To
-  je v pohodě." and a top/bottom meme caption, ...) and on/off modes (rain,
-  BRB, a VHS tape look, the background blur, a full privacy blur, a live webcam
-  behind you instead of the room: the ISS, the Shibuya crossing, Abbey Road or
-  Sněžka, via yt-dlp + ffmpeg, ...) are in a
+  je v pohodě.", a top/bottom meme caption, a jump to hyperspace behind you and
+  opening titles scrolling into the stars, about CRISP and Makalu unless
+  `~/.config/matrix-cam/crawl.txt` says otherwise, ...) and on/off modes (rain,
+  BRB, a VHS tape look, you as a flickering blue hologram, the background blur, a
+  full privacy blur, a live webcam behind you instead of the room: the ISS, the
+  Shibuya crossing, Abbey Road or Sněžka, via yt-dlp + ffmpeg, ...) are in a
   rofi menu on `$mod+Shift+m`, each with a fixed number (type it + Enter);
   `$mod+Ctrl+m` clears everything at once except the two blurs (a panic must
   not reveal the room), and `matrix-cam fx <id|number>` runs one from a terminal.

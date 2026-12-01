@@ -10,7 +10,8 @@ Type=notify
 NotifyAccess=main
 # The name tag effect reads MATRIX_CAM_NAME (default: the account's full name) and
 # MATRIX_CAM_ROLE from the same env file, e.g. MATRIX_CAM_ROLE="Software engineer";
-# the meme caption MATRIX_CAM_MEME="TOP LINE|BOTTOM LINE".
+# the meme caption MATRIX_CAM_MEME="TOP LINE|BOTTOM LINE". The opening titles read
+# ~/.config/matrix-cam/crawl.txt if there is one (title lines, blank line, paragraphs).
 # Optional filter options, e.g. MATRIX_CAM_ARGS="--blur 20 --rain-behind"
 # (see ~/scripts/matrix-cam.py --help); `matrix-cam off && matrix-cam on` to apply.
 Environment=MATRIX_CAM_ARGS=

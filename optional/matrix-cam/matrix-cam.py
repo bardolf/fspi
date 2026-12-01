@@ -92,6 +92,8 @@ MENU = (
   ("shades",   "14", "once",   "🕶️", "Deal with it",    "brýle sluneční deal with it cool meme"),
   ("onfire",   "15", "once",   "🔥",  "On fire: To je v pohodě", "hoří oheň požár pohoda v pohodě meme"),
   ("caption",  "16", "once",   "💬",  "Meme caption",    "nápis meme meeting email e-mail text"),
+  ("hyper",    "17", "once",   "🚀",  "Hyperspace jump", "hyperprostor skok vesmír hvězdy warp star wars hvězdné války"),
+  ("crawl",    "18", "once",   "📜",  "Opening titles",  "titulky úvod intro epizoda crisp makalu star wars hvězdné války"),
   ("rain",     "20", "mode",   "🌧️", "Digital rain",    "déšť matrix znaky"),
   ("brb",      "21", "mode",   "☕",  "BRB: Hned jsem zpátky", "brb pryč hned jsem zpátky přestávka pauza káva away"),
   ("ship",     "22", "mode",   "🖥️", "Ship computer (Holly)", "palubní počítač holly hlava obrazovka monitor crt retro loď"),
@@ -105,6 +107,7 @@ MENU = (
   ("bg_shibuya", "30", "mode", "🚦",  "Live behind me: Shibuya", "živě pozadí tokio japonsko křižovatka shibuya"),
   ("bg_abbey", "31", "mode",   "🚶",  "Live behind me: Abbey Road", "živě pozadí londýn přechod abbey road"),
   ("bg_snezka", "32", "mode",  "🏔️", "Live behind me: Sněžka", "živě pozadí hory krkonoše sněžka kamera"),
+  ("holo",     "33", "mode",   "💠",  "Hologram",        "hologram projekce modrý přenos star wars hvězdné války"),
 )
 KIND = {i: kind for i, _key, kind, *_ in MENU}
 
@@ -2649,6 +2652,375 @@ class Caption:
     return img
 
 
+# ---------------------------------------------------------------- space opera
+def scale_lut(*k):
+  """point() table: each channel times its factor (one factor: all three)."""
+  k = k * 3 if len(k) == 1 else k
+  return [min(255, int(v * f)) for f in k for v in range(256)]
+
+
+def starfield(w, h, rng, n):
+  """Still stars on black: n dots of random brightness, a few bigger ones, a faint glow."""
+  img = Image.new("RGB", (w, h))
+  d = ImageDraw.Draw(img)
+  for _ in range(n):
+    x, y = rng.uniform(0, w), rng.uniform(0, h)
+    b = rng.uniform(0.3, 1.0) ** 2
+    c = (int(255 * b * rng.uniform(0.8, 1.0)), int(255 * b * rng.uniform(0.88, 1.0)), int(255 * b))
+    r = rng.uniform(1.2, 1.9) if rng.random() < 0.07 else 0.7
+    d.ellipse((x - r, y - r, x + r, y + r), fill=c)
+  return ImageChops.add(img, img.filter(ImageFilter.GaussianBlur(2)).point(scale_lut(1.6)))
+
+
+class Hyperspace:
+  """Jump to hyperspace: the room behind you goes dark and fills with stars, they stretch
+  into streaks rushing past faster and faster, a flash, a moment in a blue tunnel of light,
+  another flash, and the stars stand still again before the room comes back. The stars fly
+  at you in 3-D, each streak from where a star was a moment ago to where it is now (drawn
+  at half size); behind you with the person mask, the flashes and the blue light on you
+  too. ~3.6 s."""
+
+  N = 420
+  DARK, GO, JUMP, ARRIVE, BACK, END = 0.5, 1.4, 1.45, 2.8, 3.0, 3.6  # s
+  F = 0.55  # focal length, of the width
+
+  def __init__(self, w, h, fps, rng, shake):
+    self.w, self.h, self.dt, self.rng, self.shake = w, h, 1.0 / fps, rng, shake
+    self.sw, self.sh = w // 2, h // 2
+    y, x = np.mgrid[0:self.sh, 0:self.sw].astype(np.float32)
+    r = np.hypot(x - self.sw / 2, y - self.sh / 2) / (self.sw / 2)
+    ring = 0.12 + 0.55 * np.exp(-((r - 0.55) / 0.35) ** 2)  # the tunnel: bright in a ring
+    self.tunnel = Image.fromarray(np.stack([ring * 35, ring * 105, ring * 255], -1).astype(np.uint8))
+    self.t = None
+
+  @property
+  def active(self):
+    return self.t is not None
+
+  def stop(self):
+    self.t = None
+
+  def trigger(self):
+    self.t = 0.0
+    self.x = self.rng.uniform(-1.4, 1.4, self.N)
+    self.y = self.rng.uniform(-0.8, 0.8, self.N)
+    self.z = self.rng.uniform(0.1, 2.0, self.N)
+    self.kicked = False
+
+  def speed(self, t):
+    """How fast the stars come (depth per second), and for how long a streak is exposed."""
+    if t < self.DARK:
+      return 0.08, 0.04
+    if t < self.GO:
+      return 0.08 + 7.0 * ((t - self.DARK) / (self.GO - self.DARK)) ** 3, 0.04
+    if t < self.ARRIVE:
+      return 9.0, 0.06
+    return 0.05, 0.04  # arrived: the streaks snap back into stars
+
+  def step(self):
+    if self.t is None:
+      return
+    self.t += self.dt
+    if self.t >= self.END:
+      self.t = None
+      return
+    v, _ = self.speed(self.t)
+    self.z -= v * self.dt
+    gone = self.z < 0.05
+    if gone.any():  # past us: far away again, somewhere else
+      k = int(gone.sum())
+      self.z[gone] += 1.95
+      self.x[gone] = self.rng.uniform(-1.4, 1.4, k)
+      self.y[gone] = self.rng.uniform(-0.8, 0.8, k)
+    if self.t < self.ARRIVE:  # the tunnel turns, slowly
+      a = self._tunnel() * 0.5 * self.dt
+      self.x, self.y = self.x * np.cos(a) - self.y * np.sin(a), self.x * np.sin(a) + self.y * np.cos(a)
+    if not self.kicked and self.t >= self.JUMP:
+      self.shake.kick(7)
+      self.kicked = True
+
+  def _space(self):
+    t = self.t
+    if t < self.DARK:
+      return t / self.DARK
+    if t < self.BACK:
+      return 1.0
+    return max(0.0, 1.0 - (t - self.BACK) / (self.END - self.BACK))
+
+  def _tunnel(self):
+    return 0.0 if not self.JUMP <= self.t < self.ARRIVE else min(1.0, (self.t - self.JUMP) / 0.15)
+
+  def _flash(self):
+    t = self.t
+    return np.exp(-((t - self.JUMP) / 0.06) ** 2) + 0.7 * np.exp(-((t - self.ARRIVE) / 0.06) ** 2)
+
+  def behind(self, bg, dim=1.0):
+    space, tun = self._space(), self._tunnel()
+    layer = self.tunnel.point(scale_lut(tun)) if tun > 0 else Image.new("RGB", (self.sw, self.sh))
+    d = ImageDraw.Draw(layer)
+    v, expo = self.speed(self.t)
+    f, cx, cy = self.F * self.sw, self.sw / 2, self.sh / 2
+    z0, z1 = self.z, self.z + v * expo + 0.004
+    x0, y0 = cx + f * self.x / z0, cy + f * self.y / z0
+    x1, y1 = cx + f * self.x / z1, cy + f * self.y / z1
+    b = np.clip(0.5 / z0, 0.12, 1.0) * space
+    blue = 0.35 * tun
+    col = np.stack([b * 225 * (1 - blue), b * 235 * (1 - 0.5 * blue), b * 255], -1).astype(int)
+    for i in np.flatnonzero((b > 0.03) & (np.abs(x0 - cx) < cx * 3) & (np.abs(y0 - cy) < cy * 3)):
+      d.line((x1[i], y1[i], x0[i], y0[i]), fill=tuple(col[i]), width=2 if z0[i] < 0.35 else 1)
+    glow = layer.reduce(2).filter(ImageFilter.GaussianBlur(1.2)).resize(layer.size, Image.BILINEAR)
+    stars = ImageChops.add(layer, glow).resize((self.w, self.h), Image.BILINEAR)
+    k = space * dim
+    if k > 0.99:  # nothing left of the room
+      return stars
+    return ImageChops.add(bg.point(scale_lut(1.0 - k)) if k > 0.01 else bg, stars)
+
+  def in_front(self, img):
+    tun, flash = self._tunnel(), float(self._flash())
+    if tun > 0:  # the blue light of the tunnel on you
+      img = img.point(scale_lut(1 - 0.3 * tun, 1 - 0.1 * tun, 1 + 0.2 * tun))
+    if flash > 0.02:
+      img = Image.blend(img, Image.new("RGB", img.size, (235, 242, 255)), min(0.9, 0.9 * flash))
+    return img
+
+
+class Crawl:
+  """Opening titles: the room behind you turns into stars, you dim, and gold lettering
+  scrolls up and away into the distance: an episode title and a few paragraphs about the
+  work. The text lies on a plane seen in perspective (one homography per frame; scrolling
+  is a shift on the plane), fading out far away. ~/.config/matrix-cam/crawl.txt changes the
+  text: paragraphs separated by blank lines, the first one the title, a line each. ~30 s;
+  clear (0) ends it."""
+
+  DEFAULT = """EPIZODA XLII
+VÝSTUP NA MAKALU
+
+Je to doba velkého vývoje. Statečný tým CRISPu se vydal zdolat vrchol MAKALU, projekt za projektem, ticket za ticketem.
+
+Ve sprintech, code review a merge requestech doručuje nové funkce dřív, než kdokoli stihne napsat „a kdy to bude?“
+
+Zatímco CETIN staví síť napříč celou zemí, vývojáři CRISPu hlídají, aby každý commit prošel pipeline a každé nasazení svítilo zeleně.
+
+Teď se celý tým sešel na tomto meetingu, aby rozhodl o osudu dalšího releasu…"""
+  FILE = Path.home() / ".config/matrix-cam/crawl.txt"
+  TW, WIN = 1000, 1500   # plane px: width, and the length of it in view
+  SPEED = 105            # plane px per second
+  IN, OUT = 0.8, 1.0     # s
+  GOLD = (255, 206, 72)
+  DIM = 0.45             # what is left of you while it runs
+
+  def __init__(self, w, h, fps, rng):
+    self.w, self.h, self.dt = w, h, 1.0 / fps
+    self.stars = starfield(w, h, rng, 260)
+    self.strip = None  # the text, made at the first run (crawl.txt is read then)
+    # where the plane lands in the picture: far edge narrow up high, near edge just past the
+    # bottom, about as wide as the frame (the nearest line still fits)
+    y0 = 0.09 * h
+    quad = ((0.34 * w, y0), (0.66 * w, y0), (1.04 * w, 1.04 * h), (-0.04 * w, 1.04 * h))
+    rect = ((0, 0), (self.TW, 0), (self.TW, self.WIN), (0, self.WIN))
+    a = []
+    for (x, y), (u, v) in zip(quad, rect):
+      a.append((x, y, 1, 0, 0, 0, -x * u, -y * u))
+      a.append((0, 0, 0, x, y, 1, -x * v, -y * v))
+    self.coef = np.linalg.solve(np.array(a, np.float64), np.array(rect, np.float64).ravel())
+    yy = np.arange(h, dtype=np.float32)
+    u = np.clip((yy - (y0 + 0.03 * h)) / (0.42 * h), 0.0, 1.0)
+    fade = Image.fromarray((u * u * (3 - 2 * u) * 255).astype(np.uint8)[:, None])
+    self.fade = fade.resize((w, h), Image.NEAREST)  # far away the text fades into the dark
+    self.t = None
+
+  def _text(self):
+    try:
+      text = self.FILE.read_text().strip()
+    except OSError:
+      text = ""
+    return text or self.DEFAULT
+
+  def _make_strip(self):
+    """The text on the flat plane, L: centred title lines, then justified paragraphs."""
+    title_f = load_font(64, "Red Hat Display:bold", "Noto Sans:bold", "DejaVu Sans:bold")
+    body_f = load_font(44, "Red Hat Display:bold", "Noto Sans:bold", "DejaVu Sans:bold")
+    space = body_f.getlength(" ")
+    paras = [p.strip() for p in re.split(r"\n\s*\n", self._text()) if p.strip()]
+    lines = []  # (y, font, words, justified)
+    y = 0
+    for i, p in enumerate(paras):
+      if i == 0:
+        for line in p.splitlines():
+          lines.append((y, title_f, line.strip(), None))
+          y += 1.3 * title_f.size
+        y += 1.0 * body_f.size
+        continue
+      words, cur = p.split(), []
+      for word in words:
+        if cur and body_f.getlength(" ".join(cur + [word])) > self.TW:
+          lines.append((y, body_f, cur, True))
+          y += 1.34 * body_f.size
+          cur = []
+        cur.append(word)
+      if cur:
+        lines.append((y, body_f, cur, False))
+        y += 1.34 * body_f.size
+      y += 0.75 * body_f.size
+    strip = Image.new("L", (self.TW, int(y) + 8))
+    d = ImageDraw.Draw(strip)
+    for y, font, words, justify in lines:
+      if justify is None:  # a title line
+        d.text(((self.TW - font.getlength(words)) / 2, y), words, font=font, fill=255)
+      elif justify and len(words) > 1 and (gap := (self.TW - sum(font.getlength(wd) for wd in words))
+                                           / (len(words) - 1)) < 3 * space:  # stretched to both edges
+        x = 0.0
+        for wd in words:
+          d.text((x, y), wd, font=font, fill=255)
+          x += font.getlength(wd) + gap
+      else:
+        d.text((0, y), " ".join(words), font=font, fill=255)
+    return strip
+
+  @property
+  def active(self):
+    return self.t is not None
+
+  def stop(self):
+    self.t = None
+
+  def trigger(self):
+    if self.strip is None:
+      self.strip = self._make_strip()
+    self.t = 0.0
+    # over when the last line is half faded away: the plane's row seen a fifth of the way down
+    a, b, c, d, e, f, g, h = self.coef
+    x, y = self.w / 2, 0.2 * self.h
+    row = (d * x + e * y + f) / (g * x + h * y + 1)
+    self.end = (self.strip.height - row + self.WIN) / self.SPEED
+
+  def step(self):
+    if self.t is not None:
+      self.t += self.dt
+      if self.t >= self.end:
+        self.t = None
+
+  def _k(self):
+    return min(1.0, self.t / self.IN, max(0.0, (self.end - self.t) / self.OUT))
+
+  def behind(self, bg, dim=1.0):
+    k = self._k()
+    if k < 1 or dim < 1:
+      return ImageChops.add(bg.point(scale_lut(1.0 - k * dim)), self.stars.point(scale_lut(k)))
+    return self.stars.copy()
+
+  def dim(self, img):
+    """You, darker, so the letters read over you."""
+    return img.point(scale_lut(1.0 - (1.0 - self.DIM) * self._k()))
+
+  def in_front(self, img):
+    off = self.t * self.SPEED - self.WIN  # the plane's row at the far edge of the view
+    a, b, c, d, e, f, g, h = self.coef
+    coef = (a, b, c, d + off * g, e + off * h, f + off, g, h)
+    text = self.strip.transform((self.w, self.h), Image.PERSPECTIVE, coef, Image.BILINEAR)
+    mask = ImageChops.multiply(text, self.fade)
+    k = self._k()
+    if k < 1:
+      mask = mask.point([int(v * k) for v in range(256)])
+    img.paste(self.GOLD, (0, 0, self.w, self.h), mask)
+    return img
+
+
+class Hologram:
+  """"Hologram" mode: you as a flickering blue projection in a dark room. The person mask
+  cuts you out and you turn into translucent blue-white light: scanlines you can see the
+  room through, a brighter band rolling up, a faint glow around you, now and then a flicker
+  or a slice of you jumping sideways, and a cone of light rising from a projector at the
+  bottom. Switched on you build up from the bottom, switched off you flicker out."""
+
+  TINT = (0.5, 1.0, 1.4)     # the colour of it all, per channel (blue clips: cyan-white highlights)
+  ROOM = 0.12                # what is left of the room's brightness
+  ALPHA = 0.8                # how solid you are
+  ON, OFF = 0.7, 0.45        # s
+
+  def __init__(self, w, h, fps, rng):
+    self.w, self.h, self.dt, self.rng = w, h, 1.0 / fps, rng
+    self.on = False
+    self.state, self.t, self.age = "off", 0.0, 0.0
+    # It is all one colour, so it is all worked out as one brightness and tinted at the end:
+    # single-channel images, a third of the work of RGB (~7 ms a frame instead of ~18).
+    self.lift = [int(26 + 229 * (v / 255) ** 0.7) for v in range(256)]  # mid tones up: you are light
+    self.tint = [min(255, int(v * k)) for k in self.TINT for v in range(256)]
+    self.room_lut = [int(v * self.ROOM) for v in range(256)]
+    self.bloom_lut = [int(v * 0.45) for v in range(256)]
+    # the cone of light from a projector just under the bottom edge, as brightness; at a
+    # quarter of the size, like your glow: both are soft
+    qw, qh = w // 4, h // 4
+    y, x = np.mgrid[0:qh, 0:qw].astype(np.float32)
+    half = 0.03 * qw + (qh - y) / qh * 0.33 * qw
+    cone = np.clip(1.0 - np.abs(x - qw / 2) / half, 0.0, 1.0) ** 1.6 * (y / qh) ** 1.3 * 0.3
+    cone *= 0.85 + 0.15 * np.cos(np.arctan2(x - qw / 2, qh + 5 - y) * 60)  # faint rays
+    cone += 0.7 * np.exp(-(((x - qw / 2) / (0.09 * qw)) ** 2 + ((y - qh) / (0.035 * qh)) ** 2))  # the lens
+    self.cone = Image.fromarray((np.clip(cone, 0, 1) * 255).astype(np.uint8))
+    self.scan = 1.0 - 0.5 * (0.5 - 0.5 * np.cos(2 * np.pi * np.arange(h) / 4))  # period 4 px
+    self.glitch = []  # [frames left, y0, y1, dx]
+
+  @property
+  def active(self):
+    return self.state != "off"
+
+  def stop(self):
+    self.on, self.state = False, "off"
+
+  def step(self):
+    self.t += self.dt
+    self.age += self.dt
+    if self.on and self.state in ("off", "closing"):
+      self.state, self.t = "opening", 0.0
+    elif not self.on and self.state in ("on", "opening"):
+      self.state, self.t = "closing", 0.0
+    elif self.state == "opening" and self.t >= self.ON:
+      self.state = "on"
+    elif self.state == "closing" and self.t >= self.OFF:
+      self.state = "off"
+    self.glitch = [[n - 1, *rest] for n, *rest in self.glitch if n > 1]
+    if self.rng.random() < 0.025:  # a slice of you jumps sideways for a few frames
+      for _ in range(self.rng.integers(1, 4)):
+        y0 = int(self.rng.uniform(0, self.h - 20))
+        self.glitch.append([int(self.rng.integers(2, 6)), y0, y0 + int(self.rng.uniform(6, 50)),
+                            int(self.rng.choice((-1, 1)) * self.rng.uniform(6, 30))])
+
+  def render(self, img, person):
+    if self.state == "off" or person is None:
+      return img
+    w, h = self.w, self.h
+    k = 1.0
+    if self.state == "opening":
+      k = self.t / self.ON
+    elif self.state == "closing":
+      k = 1.0 - self.t / self.OFF
+    lum = img.convert("L")
+    # how solid each row is: scanlines, the rolling band, the flicker, the build-up
+    yy = np.arange(h, dtype=np.float32)
+    band_y = h + 80 - (self.age * 140) % (h + 240)
+    rows = self.scan * (0.82 + 0.4 * np.exp(-((yy - band_y) / 28) ** 2))
+    flick = self.rng.uniform(0.45, 0.8) if self.rng.random() < 0.04 else self.rng.uniform(0.93, 1.0)
+    if self.state == "opening":  # built up from the bottom, unsteadily
+      rows *= np.clip((yy - h * (1 - k * 1.15)) / 40, 0, 1) * self.rng.uniform(0.5, 1.0)
+    elif self.state == "closing":
+      flick *= k * self.rng.uniform(0.2, 1.0)
+    rows = np.clip(rows * self.ALPHA * flick, 0, 1)
+    gain = Image.fromarray((rows * 255).astype(np.uint8)[:, None]).resize((w, h), Image.NEAREST)
+    alpha = ImageChops.multiply(person, gain)
+    you = lum
+    if self.glitch:
+      you = lum.copy()
+      for _, y0, y1, dx in self.glitch:
+        for im in (you, alpha):
+          im.paste(im.crop((0, y0, w, y1)), (dx, y0))
+    # light on the dark room: the projector's cone and the light of you glowing out into it
+    glow = ImageChops.multiply(you.reduce(4).point(self.lift), alpha.reduce(4)).filter(ImageFilter.GaussianBlur(4))
+    light = ImageChops.add(self.cone, glow.point(self.bloom_lut)).resize((w, h), Image.BILINEAR)
+    mono = Image.composite(you.point(self.lift), ImageChops.add(lum.point(self.room_lut), light), alpha)
+    out = Image.merge("RGB", (mono, mono, mono)).point(self.tint)
+    return Image.blend(img, out, k) if k < 1 else out  # the room darkening as it switches on
+
+
 # ---------------------------------------------------------------- live backgrounds
 class LiveBackground:
   """A live webcam behind you instead of the room (the person mask keeps you in front):
@@ -3062,15 +3434,18 @@ def main():
   shades = Shades(w, h, args.fps)
   onfire = OnFire(w, h, args.fps, np.random.default_rng(args.seed))
   caption = Caption(w, h, args.fps)
+  hyper = Hyperspace(w, h, args.fps, np.random.default_rng(args.seed), shake)
+  crawl = Crawl(w, h, args.fps, np.random.default_rng(args.seed))
+  holo = Hologram(w, h, args.fps, np.random.default_rng(args.seed))
   person = None  # the latest person mask, for commands that need the head
   blur_radius = args.blur if args.blur > 0 else 12.0
   # the rain starts off (the menu turns it on), except in --demo, which shows everything
   modes = {"rain": args.demo, "blur": seg is not None and args.blur > 0, "brb": False, "ship": False,
-           "privacy": False, "winter": False, "witness": False, "ticker": False, "vhs": False}
+           "privacy": False, "winter": False, "witness": False, "ticker": False, "vhs": False, "holo": False}
   live = LiveBackground(w, h)
   modes.update(dict.fromkeys(LIVE_BACKGROUNDS, False))
   # without the person mask there is no background to swap or blur
-  hidden = (() if seg else ("blur", *LIVE_BACKGROUNDS)) + (() if facedet else ("ship",))
+  hidden = (() if seg else ("blur", "holo", *LIVE_BACKGROUNDS)) + (() if facedet else ("ship",))
 
   def stop_effects():
     """Everything running gone at once (the modes stay switched as they are)."""
@@ -3092,6 +3467,9 @@ def main():
     shades.stop()
     onfire.stop()
     caption.stop()
+    hyper.stop()
+    crawl.stop()
+    holo.stop()  # at once, like the ship computer
 
   def run(cmd):
     """Applies one menu command; True when a mode changed (the menu file needs a rewrite)."""
@@ -3132,6 +3510,10 @@ def main():
       onfire.trigger()
     elif cmd == "caption":
       caption.trigger()
+    elif cmd == "hyper":
+      hyper.trigger()
+    elif cmd == "crawl":
+      crawl.trigger()
     elif cmd == "clear":
       stop_effects()
       on = [i for i in modes if KIND[i] == "mode" and modes[i]]  # filters stay as they are
@@ -3347,6 +3729,10 @@ def main():
       shades.step()
       onfire.step()
       caption.step()
+      hyper.step()
+      crawl.step()
+      holo.on = modes["holo"]
+      holo.step()
       live.set(next((k for k in LIVE_BACKGROUNDS if modes[k]), None))
       live_frame = live.frame if person is not None else None
       fx = tint > 0.01 or st.inten.max() >= 0.004
@@ -3355,10 +3741,11 @@ def main():
       # something to draw behind the person (needs the mask, and a background to draw on)
       behind = person is not None and (fw.active or wfw.active or halo.active or winter.active
                                        or clones.active or onfire.active or live_frame is not None
+                                       or hyper.active or crawl.active
                                        or (fx and args.rain_behind))
       if fx or bg is not None or behind or any(e.active for e in (
           code, fw, wfw, stamp, shake, away, ship, confetti, halo, mind, privacy, winter,
-          nametag, clones, witness, ticker, vhs, shades, onfire, caption, live)):
+          nametag, clones, witness, ticker, vhs, shades, onfire, caption, hyper, crawl, holo, live)):
         if img is None:
           img = Image.frombytes("RGB", (w, h), buf)
         raw = img  # the camera as it is, for the ship computer
@@ -3385,6 +3772,11 @@ def main():
             bg = clones.render(bg, raw, person)
           if onfire.active:
             bg = onfire.behind(bg)
+          if hyper.active:
+            bg = hyper.behind(bg)
+          if crawl.active:
+            bg = crawl.behind(bg)
+            img = crawl.dim(img)
           img = Image.composite(img, bg, person)
         else:  # no person mask: over everything, and dim the person less
           if fw.active:
@@ -3393,6 +3785,12 @@ def main():
             img = wfw.night(img, dim=0.5)
           if onfire.active:
             img = onfire.behind(img)
+          if hyper.active:
+            img = hyper.behind(img, dim=0.5)
+          if crawl.active:
+            img = crawl.behind(img, dim=0.6)
+        if holo.active:  # you as light, the room dark
+          img = holo.render(img, person)
         if ship.active:  # the head alone on the old screen, instead of the picture
           img = ship.render(img, raw, person)
         if witness.active:
@@ -3413,12 +3811,16 @@ def main():
           img = confetti.render(img)
         if nametag.active:
           img = nametag.render(img)
+        if crawl.active:
+          img = crawl.in_front(img)
         if ticker.active:
           img = ticker.render(img)
         if caption.active:
           img = caption.render(img)
         if live.active:
           img = live.badge(img)
+        if hyper.active:  # the flashes and the tunnel light, over everything
+          img = hyper.in_front(img)
         if code.active:
           code.sample(img, person)
         if fx and not (seg and args.rain_behind):
