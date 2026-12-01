@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # matrix-cam — ovládání Matrix Cam (optional/matrix-cam), nasazeno jako ~/.local/bin/matrix-cam
 #
-#   on        start the filter as a user service, feeding "Matrix Cam"; it uses the real
-#             camera (and the CPU) only while an app shows Matrix Cam
-#   off       stop it
+#   on [rs]   start the filter as a user service, feeding "Matrix Cam"; it uses the real
+#             camera (and the CPU) only while an app shows Matrix Cam. Two of them:
+#             matrix-cam.service, the Python filter (on), and matrix-cam-rs.service, its
+#             Rust port (on rs, optional/matrix-cam-rs). One at a time (Conflicts=).
+#   off       stop it, whichever runs
 #   status    is it running, which device, which effects are on, recent log
 #   menu      rofi menu of the effects, always in the same order (by number): a number
 #             + Enter runs that one                                 — sway: $mod+Shift+m
@@ -11,22 +13,53 @@
 #   clear     all effects off at once, clean picture                — sway: $mod+Ctrl+m
 #   preview   watch the Matrix Cam output in ffplay
 #
-# The effects (ids, labels, which are on) come from the running filter, however it was
-# started: it publishes them to $XDG_RUNTIME_DIR/matrix-cam.menu and reads effect ids
+# Everything but on works with whichever filter runs.
+#
+# The effects (ids, labels, which are on) come from the running filter (either one), however
+# it was started: it publishes them to $XDG_RUNTIME_DIR/matrix-cam.menu and reads effect ids
 # from the FIFO $XDG_RUNTIME_DIR/matrix-cam.cmd. A new effect therefore only needs
-# adding to MENU in matrix-cam.py.
+# adding to MENU in matrix-cam.py (and, ported, to MENU in matrix-cam-rs's src/control.rs).
 #
 # off is deliberately on no key and not in the menu: one stray press would kill the
 # camera in the middle of a call. Filter options (blur radius, --rain-behind, ...) go to
 # ~/.config/matrix-cam/env as MATRIX_CAM_ARGS="...", see ~/scripts/matrix-cam.py --help.
 set -euo pipefail
 
-UNIT=matrix-cam.service
 LABEL="Matrix Cam"
 RUN_DIR="${XDG_RUNTIME_DIR:-/run/user/$UID}"
 PID_FILE="$RUN_DIR/matrix-cam.pid"
 CMD_FIFO="$RUN_DIR/matrix-cam.cmd"
 MENU_FILE="$RUN_DIR/matrix-cam.menu"
+PY_UNIT=matrix-cam.service
+RS_UNIT=matrix-cam-rs.service
+
+# The unit that runs now (either filter), else the Python one.
+UNIT=$PY_UNIT
+for u in $PY_UNIT $RS_UNIT; do
+  if systemctl --user is-active --quiet "$u" 2>/dev/null; then
+    UNIT=$u
+    break
+  fi
+done
+
+# Whether the Rust filter is installed (optional/matrix-cam-rs/setup.sh).
+rs_installed() {
+  [[ -f "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$RS_UNIT" ]]
+}
+
+# The unit of a filter: "rs" is the Rust port, anything else the Python one.
+unit_of() {
+  if [[ "$1" == rs ]]; then echo "$RS_UNIT"; else echo "$PY_UNIT"; fi
+}
+
+# Starts a unit, with a message for a terminal or (from a sway key) a notification.
+start_unit() {
+  local unit=$1
+  if [[ "$unit" == "$RS_UNIT" ]] && ! rs_installed; then
+    die "The Rust filter is not installed — run optional/matrix-cam-rs/setup.sh"
+  fi
+  systemctl --user start "$unit" || die "Failed to start — journalctl --user -u $unit -n 20"
+}
 
 notify() {
   notify-send -a "$LABEL" -t 4000 "$LABEL" "$1" 2>/dev/null || true
@@ -61,7 +94,8 @@ filter_pid() {
   [[ -r "$PID_FILE" ]] || return 1
   pid=$(<"$PID_FILE")
   [[ "$pid" =~ ^[0-9]+$ ]] || return 1
-  [[ "$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null)" == *matrix-cam.py* ]] || return 1
+  [[ "$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null)" == *matrix-cam.py* ||
+    "$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null)" == *matrix-cam-rs* ]] || return 1
   echo "$pid"
 }
 
@@ -102,15 +136,16 @@ list_fx() {
 }
 
 start_from_menu() {
-  local idx
-  idx=$(printf '▶️  Start Matrix Cam\n' | rofi -dmenu -i -no-custom -format i -p "$LABEL" \
-    -mesg "Matrix Cam is off. Once on, pick \"$LABEL\" in the app; the real camera is used only while one shows it.") || return 0
-  [[ "$idx" == 0 ]] || return 0
-  if systemctl --user start "$UNIT"; then
-    notify "On — pick \"$LABEL\" as the camera in the app"
-  else
-    notify "Failed to start — journalctl --user -u $UNIT -n 20"
+  local idx units=("$PY_UNIT") rows=("▶️  Start Matrix Cam")
+  if rs_installed; then
+    units+=("$RS_UNIT")
+    rows+=("▶️  Start Matrix Cam (Rust)")
   fi
+  idx=$(printf '%s\n' "${rows[@]}" | rofi -dmenu -i -no-custom -format i -p "$LABEL" \
+    -mesg "Matrix Cam is off. Once on, pick \"$LABEL\" in the app; the real camera is used only while one shows it.") || return 0
+  [[ "$idx" =~ ^[0-9]+$ ]] && ((idx < ${#units[@]})) || return 0
+  start_unit "${units[idx]}"
+  notify "On — pick \"$LABEL\" as the camera in the app"
 }
 
 menu() {
@@ -190,17 +225,17 @@ menu() {
 
 case "${1:-status}" in
   on)
+    [[ -z "${2:-}" || "$2" == rs ]] || { echo "usage: $(basename "$0") on [rs]" >&2; exit 2; }
     if service_running; then
-      echo "Matrix Cam is already on ($(loopback_dev || echo '?'))"
+      echo "Matrix Cam is already on: $UNIT ($(loopback_dev || echo '?'))"
+      [[ "$UNIT" == "$(unit_of "${2:-}")" ]] || echo "  to switch: matrix-cam off && matrix-cam on${2:+ $2}"
     elif pid=$(filter_pid); then
       echo "Matrix Cam is already running by hand (pid $pid) — Ctrl+C it there, or: matrix-cam off"
-    elif systemctl --user start "$UNIT"; then
-      echo "Matrix Cam on ($(loopback_dev || echo '?')) — pick \"$LABEL\" as the camera in the app"
+    else
+      start_unit "$(unit_of "${2:-}")"
+      echo "Matrix Cam on: $(unit_of "${2:-}") ($(loopback_dev || echo '?')) — pick \"$LABEL\" as the camera in the app"
       echo "  \$mod+Shift+m  effects menu    \$mod+Ctrl+m  clear all"
       echo "  real camera used only while an app shows Matrix Cam;  matrix-cam off  to stop"
-    else
-      echo "Failed to start — journalctl --user -u $UNIT -n 20" >&2
-      exit 1
     fi
     ;;
   off)
@@ -216,7 +251,7 @@ case "${1:-status}" in
     ;;
   status)
     if service_running; then
-      echo "Matrix Cam: on ($(loopback_dev || echo 'no loopback device!'))"
+      echo "Matrix Cam: on, $UNIT ($(loopback_dev || echo 'no loopback device!'))"
     elif pid=$(filter_pid); then
       echo "Matrix Cam: running by hand, pid $pid ($(loopback_dev || echo 'no loopback device!'))"
     else
@@ -251,7 +286,7 @@ case "${1:-status}" in
     exec ffplay -hide_banner -loglevel error -window_title "$LABEL" -f v4l2 "$dev"
     ;;
   *)
-    echo "usage: $(basename "$0") on|off|status|menu|fx [<id>|<number>]|clear|preview" >&2
+    echo "usage: $(basename "$0") on [rs]|off|status|menu|fx [<id>|<number>]|clear|preview" >&2
     exit 2
     ;;
 esac

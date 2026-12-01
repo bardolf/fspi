@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# optional: Matrix Cam in Rust (experiment): blur + rain of matrix-cam as one binary, service matrix-cam-rs
+# optional: Matrix Cam in Rust: matrix-cam with all its effects as one binary (a fraction of the CPU), service matrix-cam-rs
 # installed: test -x "$HOME/.local/bin/matrix-cam-rs"
 set -euo pipefail
 
@@ -8,7 +8,7 @@ PROJECT_ROOT=$(cd "$STEP_DIR/../.." && pwd)
 source "$PROJECT_ROOT/lib/logging.sh"
 source "$PROJECT_ROOT/lib/utils.sh"
 
-log_info "Optional: Matrix Cam in Rust (matrix-cam-rs, next to the Python filter)"
+log_info "Optional: Matrix Cam in Rust (matrix-cam-rs, next to the Python filter, same effects menu)"
 
 # Stojí na tom, co nastaví optional/matrix-cam: zařízení v4l2loopback "Matrix Cam"
 # a segmentační model. Druhou kopii modelu ani modprobe konfigurace nedělá.
@@ -18,6 +18,13 @@ if [[ ! -f "$MODEL" ]]; then
   exit 1
 fi
 
+# The ship computer, the secret witness and the shades need the face model (also from
+# optional/matrix-cam); without it the filter runs and leaves the ship computer out.
+FACE_MODEL="$HOME/.local/share/matrix-cam/ultraface-RFB-320.onnx"
+[[ -f "$FACE_MODEL" ]] || log_warn "No $FACE_MODEL — re-run optional/matrix-cam/setup.sh for the face effects"
+
+# Live backgrounds (yt-dlp + ffmpeg) and the news ticker (curl) run those programs, which
+# optional/matrix-cam/setup.sh installs.
 PACKAGES=(
   rust
   cargo
@@ -47,6 +54,6 @@ ensure_file_copy "$STEP_DIR/files/matrix-cam-rs.service" "$HOME/.config/systemd/
 systemctl --user daemon-reload
 
 log_info "Matrix Cam in Rust ready:"
-log_info "  Start/stop:  systemctl --user start|stop matrix-cam-rs  (stops matrix-cam.service, and vice versa)"
+log_info "  Start/stop:  matrix-cam on rs | matrix-cam off  (stops matrix-cam.service, and vice versa)"
 log_info "  Options:     MATRIX_CAM_RS_ARGS=\"--rain\" in ~/.config/matrix-cam/env (matrix-cam-rs --help)"
 log_info "  Logs:        journalctl --user -u matrix-cam-rs"

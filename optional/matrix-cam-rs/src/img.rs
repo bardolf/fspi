@@ -30,30 +30,77 @@ pub fn mirror(rgb: &mut [u8], w: usize) {
 }
 
 /// Block average by an integer factor k, the last blocks partial (PIL's reduce(k)):
-/// a sw x sh image becomes ceil(sw/k) x ceil(sh/k).
+/// a sw x sh image becomes ceil(sw/k) x ceil(sh/k). The k rows of a block row are summed
+/// column by column first (whole rows: it vectorises), then each block's columns; the
+/// rounded division by the block size is a multiply by its reciprocal.
 pub fn reduce<const CH: usize>(src: &[u8], sw: usize, sh: usize, k: usize, dst: &mut [u8], sums: &mut Vec<u32>) {
+  if k <= 16 {
+    // the column sums of up to 16 rows fit u16: twice the lanes of u32
+    thread_local! {
+      static COLS: std::cell::RefCell<Vec<u16>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    return COLS.with_borrow_mut(|cols| reduce_in::<CH, u16>(src, sw, sh, k, dst, cols));
+  }
+  reduce_in::<CH, u32>(src, sw, sh, k, dst, sums)
+}
+
+fn reduce_in<const CH: usize, S>(src: &[u8], sw: usize, sh: usize, k: usize, dst: &mut [u8], sums: &mut Vec<S>)
+where
+  S: Copy + Default + From<u8> + Into<u32> + std::ops::AddAssign,
+{
   let (dw, dh) = (sw.div_ceil(k), sh.div_ceil(k));
+  let n = sw * CH;
   sums.clear();
-  sums.resize(dw * CH, 0);
+  sums.resize(n, S::default());
   for y in 0..dh {
     let (y0, y1) = (y * k, ((y + 1) * k).min(sh));
-    sums.fill(0);
-    for row in src[y0 * sw * CH..y1 * sw * CH].chunks_exact(sw * CH) {
-      for (acc, block) in sums.chunks_exact_mut(CH).zip(row.chunks(k * CH)) {
-        for px in block.chunks_exact(CH) {
-          for c in 0..CH {
-            acc[c] += u32::from(px[c]);
-          }
-        }
+    sums.fill(S::default());
+    for row in src[y0 * n..y1 * n].chunks_exact(n) {
+      for (a, &v) in sums.iter_mut().zip(row) {
+        *a += S::from(v);
       }
     }
     let out = &mut dst[y * dw * CH..(y + 1) * dw * CH];
-    for (x, (o, s)) in out.chunks_exact_mut(CH).zip(sums.chunks_exact(CH)).enumerate() {
-      let n = ((y1 - y0) * (((x + 1) * k).min(sw) - x * k)) as u32;
+    let rows = y1 - y0;
+    let full = sw / k;
+    let div = Div::new((rows * k) as u32);
+    for (o, blk) in out.chunks_exact_mut(CH).zip(sums.chunks_exact(k * CH)).take(full) {
       for c in 0..CH {
-        o[c] = ((s[c] + n / 2) / n) as u8;
+        let mut t = 0u32;
+        for i in 0..k {
+          t += blk[i * CH + c].into();
+        }
+        o[c] = div.round(t);
       }
     }
+    if full < dw {
+      // the partial block at the right edge
+      let cols = sw - full * k;
+      let div = Div::new((rows * cols) as u32);
+      for c in 0..CH {
+        let t: u32 = (0..cols).map(|i| sums[(full * k + i) * CH + c].into()).sum();
+        out[full * CH + c] = div.round(t);
+      }
+    }
+  }
+}
+
+/// Rounded division by a fixed n (1..=65536) of sums up to 255 * n: (t + n/2) / n as a
+/// multiply and a shift, exact there (the error of the reciprocal stays below 1/n).
+#[derive(Clone, Copy)]
+struct Div {
+  n: u32,
+  m: u64,
+}
+
+impl Div {
+  fn new(n: u32) -> Div {
+    Div { n, m: (1u64 << 40).div_ceil(u64::from(n)) }
+  }
+
+  #[inline(always)]
+  fn round(self, t: u32) -> u8 {
+    ((u64::from(t + self.n / 2) * self.m) >> 40) as u8
   }
 }
 
@@ -97,67 +144,78 @@ pub fn gaussian_blur<const CH: usize>(buf: &mut [u8], w: usize, h: usize, sigma:
   let l = ((big_l - 1.0) / 2.0).floor();
   let a = (2.0 * l + 1.0) * (l * (l + 1.0) - 3.0 * s2) / (6.0 * (s2 - (l + 1.0) * (l + 1.0)));
   let (l, inv) = (l as usize, 1.0 / (2.0 * (l + a) + 1.0));
+  // The box filters along the two axes commute, so: the three vertical passes, then the
+  // three horizontal ones as vertical passes over the transposed picture. A vertical pass
+  // works on whole rows and vectorises; a horizontal running sum does not.
+  let Scratch { acc, out, t } = scratch;
   for _ in 0..3 {
-    box_h::<CH>(buf, w, l, a, inv, &mut scratch.line);
-    box_v::<CH>(buf, w, h, l, a, inv, scratch);
+    box_v::<CH>(buf, w, h, l, a, inv, acc, out);
   }
+  transpose::<CH>(buf, w, h, t);
+  for _ in 0..3 {
+    box_v::<CH>(t, h, w, l, a, inv, acc, out);
+  }
+  transpose::<CH>(t, h, w, out);
+  buf.copy_from_slice(&out[..w * h * CH]);
 }
 
 /// Reusable buffers of gaussian_blur.
 #[derive(Default)]
 pub struct Scratch {
-  line: Vec<f32>,
-  acc: Vec<f32>,
+  acc: Vec<u32>,
   out: Vec<u8>,
+  t: Vec<u8>,
 }
 
-fn box_h<const CH: usize>(buf: &mut [u8], w: usize, l: usize, a: f32, inv: f32, line: &mut Vec<f32>) {
-  // each row into a line with l+1 pixels of edge on both sides, then a running sum
-  let pad = l + 1;
-  line.resize((w + 2 * pad) * CH, 0.0);
-  for row in buf.chunks_exact_mut(w * CH) {
-    for x in 0..w + 2 * pad {
-      let sx = x.saturating_sub(pad).min(w - 1);
-      for c in 0..CH {
-        line[x * CH + c] = f32::from(row[sx * CH + c]);
-      }
-    }
-    for c in 0..CH {
-      let at = |x: usize| line[x * CH + c]; // x in line coordinates: pixel x - pad
-      let mut s: f32 = (pad - l..=pad + l).map(at).sum();
-      for x in 0..w {
-        let p = x + pad;
-        row[x * CH + c] = ((s + a * (at(p - l - 1) + at(p + l + 1))) * inv + 0.5) as u8;
-        s += at(p + l + 1) - at(p - l);
+/// src (w x h pixels of CH bytes) transposed into dst (h x w), in tiles that stay in cache.
+fn transpose<const CH: usize>(src: &[u8], w: usize, h: usize, dst: &mut Vec<u8>) {
+  const T: usize = 32;
+  dst.resize(w * h * CH, 0);
+  for by in (0..h).step_by(T) {
+    for bx in (0..w).step_by(T) {
+      for y in by..(by + T).min(h) {
+        for x in bx..(bx + T).min(w) {
+          let (s, d) = ((y * w + x) * CH, (x * h + y) * CH);
+          for c in 0..CH {
+            dst[d + c] = src[s + c];
+          }
+        }
       }
     }
   }
 }
 
-fn box_v<const CH: usize>(buf: &mut [u8], w: usize, h: usize, l: usize, a: f32, inv: f32, sc: &mut Scratch) {
-  // all columns at once, row by row: contiguous, so it vectorises
+/// One extended box pass down the columns: out = (sum of the 2l+1 pixels + a * the two
+/// next ones) / (2(l + a) + 1), edges extended. All columns at once, row by row, in 16-bit
+/// fixed point on u32 lanes, so that it vectorises (within ±1 of the float version).
+#[allow(clippy::too_many_arguments)]
+fn box_v<const CH: usize>(buf: &mut [u8], w: usize, h: usize, l: usize, a: f32, inv: f32, acc: &mut Vec<u32>, out: &mut Vec<u8>) {
   let n = w * CH;
   let (l, hi) = (l as isize, h as isize);
-  sc.acc.clear();
-  sc.acc.resize(n, 0.0);
-  sc.out.resize(n * h, 0);
+  // weights of the sum and of the two fractional neighbours, in 1/65536
+  let (ka, kb) = ((inv * 65536.0).round() as u32, (a * inv * 65536.0).round() as u32);
+  acc.clear();
+  acc.resize(n, 0);
+  out.resize(n * h, 0);
   let row = |y: isize| (y.clamp(0, hi - 1) as usize) * n;
   for i in -l..=l {
     let r = row(i);
-    for (s, &v) in sc.acc.iter_mut().zip(&buf[r..r + n]) {
-      *s += f32::from(v);
+    for (s, &v) in acc.iter_mut().zip(&buf[r..r + n]) {
+      *s += u32::from(v);
     }
   }
   for y in 0..hi {
     let (rm, rp, rs) = (row(y - l - 1), row(y + l + 1), row(y - l));
-    let o = &mut sc.out[y as usize * n..(y as usize + 1) * n];
-    for k in 0..n {
-      let (vm, vp, vs) = (f32::from(buf[rm + k]), f32::from(buf[rp + k]), f32::from(buf[rs + k]));
-      o[k] = ((sc.acc[k] + a * (vm + vp)) * inv + 0.5) as u8;
-      sc.acc[k] += vp - vs;
+    let o = &mut out[y as usize * n..(y as usize + 1) * n];
+    let (bm, bp, bs) = (&buf[rm..rm + n], &buf[rp..rp + n], &buf[rs..rs + n]);
+    for ((((o, s), &vm), &vp), &vs) in o.iter_mut().zip(acc.iter_mut()).zip(bm).zip(bp).zip(bs) {
+      let (vm, vp, vs) = (u32::from(vm), u32::from(vp), u32::from(vs));
+      // a weighted mean of bytes: at most 255 (plus rounding), the min only for the compiler
+      *o = ((*s * ka + (vm + vp) * kb + 32768) >> 16).min(255) as u8;
+      *s = *s + vp - vs;
     }
   }
-  buf.copy_from_slice(&sc.out[..n * h]);
+  buf.copy_from_slice(&out[..n * h]);
 }
 
 /// Bilinear sampling positions for an upscale from n to m (PIL's: pixel centres aligned,
@@ -324,6 +382,32 @@ mod tests {
     eprintln!("zune-jpeg decode {dec:.2} ms, mirror {:.2} ms", t.elapsed().as_secs_f64() * 1e3 / f64::from(n));
   }
 
+  /// The fast reduce gives what the plain block average gives, edges and all.
+  #[test]
+  fn reduce_exact() {
+    let mut r = crate::rng::Rng::new(3);
+    for &(w, h, k) in &[(1280usize, 720usize, 5usize), (1280, 720, 4), (301, 133, 2), (37, 21, 8), (17, 9, 16)] {
+      let src: Vec<u8> = (0..w * h * 3).map(|_| r.below(256) as u8).collect();
+      let (dw, dh) = (w.div_ceil(k), h.div_ceil(k));
+      let mut got = vec![0u8; dw * dh * 3];
+      reduce::<3>(&src, w, h, k, &mut got, &mut Vec::new());
+      for y in 0..dh {
+        for x in 0..dw {
+          for c in 0..3 {
+            let (mut t, mut n) = (0u32, 0u32);
+            for yy in y * k..((y + 1) * k).min(h) {
+              for xx in x * k..((x + 1) * k).min(w) {
+                t += u32::from(src[(yy * w + xx) * 3 + c]);
+                n += 1;
+              }
+            }
+            assert_eq!(got[(y * dw + x) * 3 + c], ((t + n / 2) / n) as u8, "{w}x{h} k{k} at {x},{y}");
+          }
+        }
+      }
+    }
+  }
+
   /// The box approximation keeps a flat image flat, and spreads an impulse symmetrically
   /// and about as wide as the Gaussian it stands for.
   #[test]
@@ -339,5 +423,30 @@ mod tests {
     let var: f32 = row.iter().enumerate().map(|(i, &v)| (i as f32 - 40.0).powi(2) * f32::from(v)).sum::<f32>() / total;
     assert!((var.sqrt() - 3.0).abs() < 0.3, "sigma {}", var.sqrt());
     assert!((0..40).all(|i| row[40 - i] == row[40 + i]));
+  }
+}
+
+#[cfg(test)]
+mod blur_parts {
+  use super::*;
+
+  #[test]
+  #[ignore]
+  fn blur_parts() {
+    let (w, h) = (320, 180);
+    let mut r = crate::rng::Rng::new(1);
+    let mut buf: Vec<u8> = (0..w * h * 3).map(|_| r.below(256) as u8).collect();
+    let (mut acc, mut out, mut t) = (Vec::new(), Vec::new(), Vec::new());
+    let n = 200;
+    let t0 = std::time::Instant::now();
+    for _ in 0..n {
+      box_v::<3>(&mut buf, w, h, 2, 0.3, 0.2, &mut acc, &mut out);
+    }
+    eprintln!("box_v 320x180x3   {:.3} ms", t0.elapsed().as_secs_f64() * 1e3 / n as f64);
+    let t0 = std::time::Instant::now();
+    for _ in 0..n {
+      transpose::<3>(&buf, w, h, &mut t);
+    }
+    eprintln!("transpose         {:.3} ms", t0.elapsed().as_secs_f64() * 1e3 / n as f64);
   }
 }

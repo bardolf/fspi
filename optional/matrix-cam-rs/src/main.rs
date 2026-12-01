@@ -5,14 +5,36 @@
 //!
 //! Like the Python filter it runs the camera only while an app reads the loopback device
 //! (v4l2loopback's client usage event, plus 5 s); otherwise the device gets black frames
-//! twice a second and the real camera is free. No effects menu: the rain is a flag.
+//! twice a second and the real camera is free. The effects and the menu are the Python
+//! filter's (src/fx, src/pipeline.rs, src/control.rs): `matrix-cam menu|fx|clear` drives
+//! either filter.
+//!
+//! For testing without a camera: `-i scene.ppm` (a still picture as the camera), `-o out.y4m`
+//! (a video file instead of the loopback), `--frames N`, `--script 30:hyper,150:holo`
+//! (menu commands at frame numbers).
 
+// The effects' toolkit and the effects mirror PIL and the Python classes as a whole (every
+// operation, every method), not just what is called right now.
+#[allow(dead_code)]
+mod canvas;
+mod control;
+#[allow(dead_code)]
+mod draw;
+mod face;
+#[allow(dead_code)]
+mod fx;
 mod img;
+mod pipeline;
 mod rain;
 mod rng;
 mod seg;
+#[cfg(test)]
+mod testkit;
+#[allow(dead_code)]
+mod text;
 mod v4l2;
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -41,9 +63,13 @@ struct Args {
   font_size: usize,
   blur: f32,
   rain: bool,
+  rain_behind: bool,
   downpour_every: f32,
   mirror: bool,
   model: PathBuf,
+  face_model: PathBuf,
+  frames: u64,
+  script: Vec<(u64, String)>,
   threads: usize,
   ort_spin: bool,
   ort_lib: Option<PathBuf>,
@@ -51,9 +77,10 @@ struct Args {
   seed: Option<u64>,
 }
 
-const USAGE: &str = "usage: matrix-cam-rs [-i CAMERA] [-o LOOPBACK] [--label L] [--size WxH] [--fps N]
-  [--font-size N] [--blur R (0 = off)] [--rain] [--downpour-every S] [--no-mirror]
-  [--model ONNX] [--threads N] [--ort-spin] [--ort-lib LIB] [--stats] [--seed N]";
+const USAGE: &str = "usage: matrix-cam-rs [-i CAMERA|still.ppm] [-o LOOPBACK|out.y4m] [--label L] [--size WxH]
+  [--fps N] [--font-size N] [--blur R (0 = start with the blur off)] [--rain] [--rain-behind]
+  [--downpour-every S] [--no-mirror] [--model ONNX] [--face-model ONNX] [--threads N]
+  [--ort-spin] [--ort-lib LIB] [--stats] [--seed N] [--frames N] [--script FRAME:CMD,...]";
 
 fn parse_args() -> Result<Args> {
   let home = std::env::var("HOME").unwrap_or_default();
@@ -69,7 +96,11 @@ fn parse_args() -> Result<Args> {
     rain: false,
     downpour_every: 0.0,
     mirror: true,
-    model: PathBuf::from(home).join(".local/share/matrix-cam/selfie_segmentation_landscape.onnx"),
+    model: PathBuf::from(&home).join(".local/share/matrix-cam/selfie_segmentation_landscape.onnx"),
+    face_model: PathBuf::from(&home).join(".local/share/matrix-cam/ultraface-RFB-320.onnx"),
+    rain_behind: false,
+    frames: 0,
+    script: Vec::new(),
     threads: 2,
     ort_spin: false,
     ort_lib: None,
@@ -92,6 +123,15 @@ fn parse_args() -> Result<Args> {
       "--font-size" => a.font_size = val()?.parse()?,
       "--blur" => a.blur = val()?.parse()?,
       "--rain" => a.rain = true,
+      "--rain-behind" => a.rain_behind = true,
+      "--face-model" => a.face_model = val()?.into(),
+      "--frames" => a.frames = val()?.parse()?,
+      "--script" => {
+        for item in val()?.split(',') {
+          let (n, cmd) = item.split_once(':').context("--script FRAME:CMD,...")?;
+          a.script.push((n.trim().parse()?, cmd.trim().to_string()));
+        }
+      }
       "--downpour-every" => a.downpour_every = val()?.parse()?,
       "--no-mirror" => a.mirror = false,
       "--model" => a.model = val()?.into(),
@@ -156,9 +196,85 @@ fn sd_notify(msg: &str) {
 /// One camera frame with the stage 1 work done on it, passed from the reader thread to
 /// the main thread and back (the buffers are reused, never reallocated per frame).
 struct Frame {
-  rgb: Vec<u8>,
+  rgb: canvas::Rgb,
   mask: Vec<u8>, // seg::MW x seg::MH
-  bg: Vec<u8>,   // w/4 x h/4, blurred
+  bg: Vec<u8>,   // w/4 x h/4, blurred (when has_bg)
+  has_bg: bool,
+  face: Option<[f32; 4]>,
+}
+
+/// What the main thread tells the reader, per frame.
+#[derive(Default)]
+struct Wants {
+  blur: AtomicBool,
+  face_every_frame: AtomicBool,
+}
+
+/// Where the frames come from: the camera, or a still picture (testing).
+enum Source {
+  Camera(v4l2::Camera),
+  Still(canvas::Rgb, Instant, u64),
+}
+
+impl Source {
+  fn open(input: &Path, w: usize, h: usize, fps: u32) -> Result<Source> {
+    if input.extension().is_some_and(|e| e == "ppm") {
+      let img = canvas::Rgb::load_pnm(input)?;
+      return Ok(Source::Still(img.resize(w, h, canvas::Filter::Bilinear), Instant::now(), 0));
+    }
+    Ok(Source::Camera(v4l2::Camera::open(input, w as u32, h as u32, fps)?))
+  }
+
+  /// The next frame into rgb; Ok(false) for a broken frame (skip it).
+  fn next(&mut self, rgb: &mut canvas::Rgb, fps: u32, t0: &mut Instant) -> Result<bool> {
+    match self {
+      Source::Camera(cam) => match cam.frame(|jpeg| {
+        *t0 = Instant::now(); // after the wait for the frame: decoding, not waiting
+        img::decode_mjpeg(jpeg, &mut rgb.px, rgb.w, rgb.h)
+      })? {
+        Some(Ok(())) => Ok(true),
+        _ => Ok(false),
+      },
+      Source::Still(img, start, n) => {
+        // paced like a camera, so that time-based things (live backgrounds) behave
+        *n += 1;
+        let due = *start + Duration::from_secs_f64(*n as f64 / f64::from(fps));
+        if let Some(wait) = due.checked_duration_since(Instant::now()) {
+          std::thread::sleep(wait);
+        }
+        *t0 = Instant::now();
+        rgb.px.copy_from_slice(&img.px);
+        Ok(true)
+      }
+    }
+  }
+}
+
+/// Where the frames go: the loopback device, or a Y4M video file (testing).
+enum Out {
+  Dev(v4l2::Sink),
+  Y4m(std::io::BufWriter<std::fs::File>),
+}
+
+impl Out {
+  fn open(path: &Path, w: usize, h: usize, fps: u32) -> Result<Out> {
+    if path.extension().is_some_and(|e| e == "y4m") {
+      let mut f = std::io::BufWriter::new(std::fs::File::create(path).with_context(|| path.display().to_string())?);
+      write!(f, "YUV4MPEG2 W{w} H{h} F{fps}:1 Ip A1:1 C420jpeg\n")?;
+      return Ok(Out::Y4m(f));
+    }
+    Ok(Out::Dev(v4l2::Sink::open(path, w as u32, h as u32)?))
+  }
+
+  fn write(&mut self, frame: &[u8]) -> std::io::Result<()> {
+    match self {
+      Out::Dev(s) => s.write(frame),
+      Out::Y4m(f) => {
+        f.write_all(b"FRAME\n")?;
+        f.write_all(frame)
+      }
+    }
+  }
 }
 
 enum Msg {
@@ -205,7 +321,16 @@ impl Gate {
 }
 
 /// The reader thread: camera, MJPEG decode, mirror, person mask, blurred background.
-fn reader(args: &Args, input: &Path, env: &ort::environment::Environment, gate: &Gate, tx: SyncSender<Msg>, pool: Receiver<Frame>) {
+fn reader(
+  args: &Args,
+  input: &Path,
+  env: &ort::environment::Environment,
+  gate: &Gate,
+  wants: &Wants,
+  mut facedet: Option<face::FaceDetector>,
+  tx: SyncSender<Msg>,
+  pool: Receiver<Frame>,
+) {
   let (w, h) = (args.w, args.h);
   let (bw, bh) = (w / 4, h / 4);
   let fatal = |e: anyhow::Error| {
@@ -228,41 +353,60 @@ fn reader(args: &Args, input: &Path, env: &ort::environment::Environment, gate: 
     }
     let start = gate.nread.load(Ordering::Relaxed);
     // None: nobody watching any more; the camera is closed when it goes out of scope
-    let err = match v4l2::Camera::open(input, w as u32, h as u32, args.fps) {
+    let blur_r = if args.blur > 0.0 { args.blur } else { 12.0 };
+    let err = match Source::open(input, w, h, args.fps) {
       Err(e) => Some(e),
-      Ok(mut cam) => loop {
+      Ok(mut src) => loop {
         if !gate.wanted() || quitting() {
           break None;
         }
-        let mut fr = pool.try_recv().unwrap_or_else(|_| Frame { rgb: vec![0; w * h * 3], mask: vec![0; seg::MW * seg::MH], bg: vec![0; bw * bh * 3] });
-        let mut t0 = Instant::now(); // after the wait for the frame: decoding, not waiting
-        match cam.frame(|jpeg| {
-          t0 = Instant::now();
-          img::decode_mjpeg(jpeg, &mut fr.rgb, w, h)
-        }) {
-          Ok(Some(Ok(()))) => {}
-          Ok(_) => continue, // a broken frame from the camera: skip it
+        let mut fr = pool.try_recv().unwrap_or_else(|_| Frame {
+          rgb: canvas::Rgb::new(w, h),
+          mask: vec![0; seg::MW * seg::MH],
+          bg: vec![0; bw * bh * 3],
+          has_bg: false,
+          face: None,
+        });
+        let mut t0 = Instant::now();
+        match src.next(&mut fr.rgb, args.fps, &mut t0) {
+          Ok(true) => {}
+          Ok(false) => continue, // a broken frame from the camera: skip it
           Err(e) => break Some(e),
         }
-        if args.mirror {
-          img::mirror(&mut fr.rgb, w);
+        if args.mirror && matches!(src, Source::Camera(_)) {
+          img::mirror(&mut fr.rgb.px, w);
         }
         let t1 = Instant::now();
-        if let Err(e) = segm.mask(&fr.rgb, w, h, &mut fr.mask) {
+        if let Err(e) = segm.mask(&fr.rgb.px, w, h, &mut fr.mask) {
           return fatal(e);
         }
         let t2 = Instant::now();
-        if args.blur > 0.0 {
-          img::area_down::<3>(&fr.rgb, w, h, &mut fr.bg, bw, bh, &mut sums);
-          img::gaussian_blur::<3>(&mut fr.bg, bw, bh, args.blur / 4.0, &mut scratch);
+        // switched by the main thread; a frame late at worst
+        fr.has_bg = wants.blur.load(Ordering::Relaxed);
+        if fr.has_bg {
+          img::area_down::<3>(&fr.rgb.px, w, h, &mut fr.bg, bw, bh, &mut sums);
+          img::gaussian_blur::<3>(&mut fr.bg, bw, bh, blur_r / 4.0, &mut scratch);
         }
-        times.add([(t1 - t0).as_secs_f64() * 1e3, (t2 - t1).as_secs_f64() * 1e3, ms(t2), 0.0]);
+        let t3 = Instant::now();
+        // every frame for the ship computer and the effects on the face, every third else
+        let n = gate.nread.load(Ordering::Relaxed);
+        fr.face = None;
+        if let Some(fd) = facedet.as_mut().filter(|_| wants.face_every_frame.load(Ordering::Relaxed) || n % 3 == 0) {
+          match fd.detect(&fr.rgb) {
+            Ok(f) => fr.face = f,
+            Err(e) => {
+              eprintln!("matrix-cam-rs: face detection off ({e:#})");
+              facedet = None;
+            }
+          }
+        }
+        times.add([(t1 - t0).as_secs_f64() * 1e3, (t2 - t1).as_secs_f64() * 1e3, (t3 - t2).as_secs_f64() * 1e3, ms(t3)]);
         gate.nread.fetch_add(1, Ordering::Relaxed);
         if tx.send(Msg::Frame(fr)).is_err() {
           return;
         }
         if args.stats && t_report.elapsed() >= Duration::from_secs(5) {
-          eprintln!("matrix-cam-rs: reader ms/frame: {}", times.take(["decode+mirror", "mask", "blur", "-"]));
+          eprintln!("matrix-cam-rs: reader ms/frame: {}", times.take(["decode+mirror", "mask", "blur", "face"]));
           t_report = Instant::now();
         }
       },
@@ -293,6 +437,12 @@ fn reader(args: &Args, input: &Path, env: &ort::environment::Environment, gate: 
 
 fn run(args: Args) -> Result<()> {
   let (w, h) = (args.w, args.h);
+  let pidf = control::runtime_path("matrix-cam.pid");
+  if let Some(pid) = control::running_pid(&pidf) {
+    // a second filter would take over the PID file and the command FIFO, and remove them
+    // on its way out — the first one would be left without a menu
+    bail!("already running (pid {pid}); stop it first: matrix-cam off");
+  }
   let input = args.input.clone().unwrap_or_else(v4l2::find_camera);
   let output = match &args.output {
     Some(o) => o.clone(),
@@ -305,28 +455,36 @@ fn run(args: Args) -> Result<()> {
     .with_name("matrix-cam-rs")
     .build()
     .map_err(|e| anyhow!("onnxruntime: {e}"))?;
-
-  let params = rain::Params::default();
-  let mut ren = rain::Renderer::new(w, h, args.font_size, &params)?;
-  let rng = args.seed.map(rng::Rng::new).unwrap_or_else(rng::Rng::from_time);
-  let mut st = rain::State::new(ren.rows, ren.cols, ren.n_glyphs, args.fps as f32, rng);
-  let mut composer = img::Composer::new(w, h, w / 4, h / 4, seg::MW, seg::MH);
-
-  let mut sink = v4l2::Sink::open(&output, w as u32, h as u32)?;
-  let viewers = match v4l2::Viewers::watch(&output) {
-    Ok(v) => Some(v),
+  let facedet = match face::FaceDetector::new(&env, &args.face_model, args.threads, args.ort_spin) {
+    Ok(f) => Some(f),
     Err(e) => {
-      eprintln!("matrix-cam-rs: cannot tell when an app reads {} ({e:#}); the camera stays on", output.display());
+      // the rest works, the ship computer is not offered
+      eprintln!("matrix-cam-rs: face detection off ({}: {e:#})", args.face_model.display());
       None
     }
   };
+
+  let mut rng = args.seed.map(rng::Rng::new).unwrap_or_else(rng::Rng::from_time);
+  let mut fx = pipeline::Effects::new(w, h, args.fps as f32, args.font_size, rng.fork(), args.blur > 0.0, args.rain, args.rain_behind, facedet.is_some())?;
+  let wants = Wants::default();
+
+  let mut sink = Out::open(&output, w, h, args.fps)?;
+  let viewers = if output.starts_with("/dev/") {
+    match v4l2::Viewers::watch(&output) {
+      Ok(v) => Some(v),
+      Err(e) => {
+        eprintln!("matrix-cam-rs: cannot tell when an app reads {} ({e:#}); the camera stays on", output.display());
+        None
+      }
+    }
+  } else {
+    None
+  };
   eprintln!(
-    "matrix-cam-rs: {} -> {} ({w}x{h}@{}, grid {}x{}, onnxruntime {}){}",
+    "matrix-cam-rs: {} -> {} ({w}x{h}@{}, onnxruntime {}){}",
     input.display(),
     output.display(),
     args.fps,
-    ren.cols,
-    ren.rows,
     lib.display(),
     if viewers.is_some() { ", camera only while an app reads it" } else { "" }
   );
@@ -338,12 +496,37 @@ fn run(args: Args) -> Result<()> {
     libc::signal(libc::SIGINT, on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t);
   }
 
+  // Runtime control: the PID file, the command FIFO, the menu file (as the Python filter).
+  // Commands are applied at the start of a frame, so effects never change halfway through one.
+  let (fifo, menu) = (control::runtime_path("matrix-cam.cmd"), control::runtime_path("matrix-cam.menu"));
+  let (cmd_tx, cmd_rx) = mpsc::channel::<String>();
+  let control_ok = std::fs::write(&pidf, format!("{}\n", std::process::id()))
+    .and_then(|()| control::read_commands(&fifo, cmd_tx))
+    .and_then(|()| control::write_menu(&menu, &fx.modes, &fx.hidden));
+  if let Err(e) = control_ok {
+    eprintln!("matrix-cam-rs: no runtime control ({e}); the menu will not reach this instance");
+  }
+  let apply_commands = |fx: &mut pipeline::Effects, script: Option<u64>| -> bool {
+    let (mut ran, mut changed) = (false, false);
+    let scripted = script.into_iter().flat_map(|n| args.script.iter().filter(move |(k, _)| *k == n).map(|(_, c)| c.clone()));
+    for cmd in cmd_rx.try_iter().chain(scripted) {
+      changed |= fx.run(&cmd);
+      ran = true;
+    }
+    if changed {
+      if let Err(e) = control::write_menu(&menu, &fx.modes, &fx.hidden) {
+        eprintln!("matrix-cam-rs: cannot update {} ({e})", menu.display());
+      }
+    }
+    ran
+  };
+
   let (tx, rx) = mpsc::sync_channel::<Msg>(2);
   let (pool_tx, pool_rx): (Sender<Frame>, Receiver<Frame>) = mpsc::channel();
   let result = std::thread::scope(|s| -> Result<()> {
     let reading = std::thread::Builder::new()
       .name("reader".into())
-      .spawn_scoped(s, || reader(&args, &input, &env, &gate, tx, pool_rx))?;
+      .spawn_scoped(s, || reader(&args, &input, &env, &gate, &wants, facedet, tx, pool_rx))?;
 
     let (mut yuv, black) = (vec![0u8; w * h * 3 / 2], img::black_i420(w, h));
     let (mut n, mut idle, mut last_out) = (0u64, false, Instant::now());
@@ -354,6 +537,8 @@ fn run(args: Args) -> Result<()> {
       if quitting() {
         break Ok(());
       }
+      wants.blur.store(fx.modes["blur"], Ordering::Relaxed);
+      wants.face_every_frame.store(fx.face_every_frame(), Ordering::Relaxed);
       let watched = gate.wanted();
       let wait = if watched { Duration::from_secs(1) / args.fps } else { Duration::from_millis(500) };
       match rx.recv_timeout(wait) {
@@ -361,34 +546,31 @@ fn run(args: Args) -> Result<()> {
           idle = false;
           n += 1;
           let t0 = Instant::now();
+          apply_commands(&mut fx, Some(n));
           if args.downpour_every > 0.0 && last_burst.elapsed().as_secs_f32() >= args.downpour_every {
-            st.trigger_burst();
+            fx.st.trigger_burst();
             last_burst = Instant::now();
           }
-          let tint = st.advance(&params, args.rain);
-          if args.blur > 0.0 {
-            composer.compose(&mut fr.rgb, &fr.mask, &fr.bg);
-          }
-          if tint > 0.01 {
-            img::tint(&mut fr.rgb, tint);
-          }
+          fx.frame(pipeline::Input { img: &mut fr.rgb, mask: &fr.mask, bg: fr.has_bg.then_some(&fr.bg[..]), face: fr.face });
           let t1 = Instant::now();
-          ren.overlay(&mut fr.rgb, &st);
+          img::to_i420(&fr.rgb.px, w, h, &mut yuv);
+          fx.output(&mut yuv); // déjà vu: last, it replays what was sent
           let t2 = Instant::now();
-          img::to_i420(&fr.rgb, w, h, &mut yuv);
-          let t3 = Instant::now();
           let _ = pool_tx.send(fr);
           if let Err(e) = sink.write(&yuv) {
             break Err(anyhow!("writing {}: {e}", output.display()));
           }
           last_out = Instant::now();
-          times.add([(t1 - t0).as_secs_f64() * 1e3, (t2 - t1).as_secs_f64() * 1e3, (t3 - t2).as_secs_f64() * 1e3, ms(t3)]);
+          times.add([(t1 - t0).as_secs_f64() * 1e3, (t2 - t1).as_secs_f64() * 1e3, ms(t2), 0.0]);
           if n == 1 {
             sd_notify("READY=1");
           }
           if args.stats && t_report.elapsed() >= Duration::from_secs(5) {
-            eprintln!("matrix-cam-rs: main ms/frame: {}", times.take(["compose+tint", "rain", "i420", "write"]));
+            eprintln!("matrix-cam-rs: main ms/frame: {}", times.take(["effects", "i420+dejavu", "write", "-"]));
             t_report = Instant::now();
+          }
+          if args.frames > 0 && n >= args.frames {
+            break Ok(());
           }
         }
         Ok(Msg::Fatal(e)) => break Err(anyhow!(e)),
@@ -397,9 +579,19 @@ fn run(args: Args) -> Result<()> {
         Err(RecvTimeoutError::Disconnected) => break Err(anyhow!("the camera reader stopped")),
         Err(RecvTimeoutError::Timeout) => {
           // no camera frame: off (nobody watching), (re)starting, or lost
+          let ran = apply_commands(&mut fx, None); // the menu works meanwhile too
           if !watched && !idle {
-            st.clear(); // nothing frozen now carries over into the next call
+            fx.idle(); // no webcam stream for nobody; the next frame brings it back
             idle = true;
+          }
+          if idle && ran {
+            // Nothing carries over into the next call, maybe hours later: neither what was
+            // still running when the last app left (frozen since), nor a stamp or fireworks
+            // picked from the menu meanwhile, which nobody saw. Modes stay on.
+            fx.stop_effects();
+          }
+          if !watched && n > 0 && !idle {
+            fx.stop_effects();
           }
           // black frames meanwhile: twice a second while nobody watches, at the full rate
           // while an app waits for the camera, so a reader's first frame is never an old
@@ -425,6 +617,15 @@ fn run(args: Args) -> Result<()> {
     }
     out
   });
+  fx.idle(); // stops the live background's processes
+  if let Out::Y4m(f) = &mut sink {
+    let _ = f.flush();
+  }
+  if std::fs::read_to_string(&pidf).is_ok_and(|p| p.trim() == std::process::id().to_string()) {
+    for f in [&fifo, &menu, &pidf] {
+      let _ = std::fs::remove_file(f);
+    }
+  }
   result
 }
 

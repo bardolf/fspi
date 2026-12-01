@@ -219,11 +219,13 @@ helpers). Conventions and code style are documented in `AGENTS.md`.
   Installing the akmod pulls `kernel-devel-matched`, which drags in only the
   core of the newest kernel when the running one is behind; `setup.sh`
   completes such a kernel, otherwise it would boot without most drivers.
-  `optional/matrix-cam-rs/` is an experiment on top of it: the blur + rain path
-  rewritten in Rust as one binary (V4L2 by hand, zune-jpeg, onnxruntime via
-  `ort`), run as `matrix-cam-rs.service` (`Conflicts=` with the Python one). It
-  needs a third of the CPU and a ninth of the memory; the measurements, and why
-  (onnxruntime's thread spinning, the two ffmpegs), are in its `README.md`.
+  `optional/matrix-cam-rs/` is the same filter rewritten in Rust as one binary
+  (V4L2 by hand, zune-jpeg, onnxruntime via `ort`, the effects on a small PIL-like
+  toolkit), with all the effects and the same menu, run as `matrix-cam-rs.service`
+  (`Conflicts=` with the Python one): `matrix-cam on rs` starts it, plain
+  `matrix-cam on` the Python one. It needs a third of the CPU and a ninth of the memory;
+  the measurements, and why (onnxruntime's thread spinning, the two ffmpegs), are
+  in its `README.md`.
 - **RustDesk**: `steps/19b_rustdesk.sh` installs the upstream RPM but keeps the
   machine outgoing-only — it disables `rustdesk.service` from boot and sets
   RustDesk's own `stop-service` flag, so just opening the GUI does not register

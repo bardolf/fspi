@@ -81,6 +81,15 @@ impl State {
     }
   }
 
+  /// A fast stream falling down column col (the clones fall apart into these).
+  pub fn add_fast_drop(&mut self, col: usize) {
+    let mut d = self.new_drop(true);
+    if let Effect::Drop { col: c, .. } = &mut d {
+      *c = col.min(self.cols - 1);
+    }
+    self.effects.push(d);
+  }
+
   pub fn trigger_burst(&mut self) {
     self.burst_left = 3.0;
     self.tint_t = Some(0.0);
@@ -259,8 +268,8 @@ pub struct Renderer {
   w: usize,
   gw: usize,
   gh: usize,
-  ox: usize,
-  oy: usize,
+  pub ox: usize,
+  pub oy: usize,
   pub n_glyphs: usize,
   atlas: Vec<u8>, // n_glyphs x ch x cw coverage
   darken: f32,

@@ -53,6 +53,33 @@ impl Rng {
     lo + self.below(hi - lo)
   }
 
+  /// numpy's rng.random(): uniform in [0, 1).
+  pub fn random(&mut self) -> f32 {
+    self.f32()
+  }
+
+  /// Standard normal (Box-Muller); rng.normal(mu, sigma) is mu + sigma * this.
+  pub fn normal(&mut self) -> f32 {
+    let u1 = (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64;
+    let u2 = (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64;
+    ((-2.0 * (1.0 - u1).ln()).sqrt() * (std::f64::consts::TAU * u2).cos()) as f32
+  }
+
+  /// numpy's rng.integers(lo, hi): uniform in [lo, hi) (hi > lo), signed.
+  pub fn integers(&mut self, lo: i32, hi: i32) -> i32 {
+    lo + self.below((hi - lo).max(1) as usize) as i32
+  }
+
+  /// One of the items (rng.choice).
+  pub fn choice<'a, T>(&mut self, items: &'a [T]) -> &'a T {
+    &items[self.below(items.len())]
+  }
+
+  /// Another generator from this one (each effect gets its own stream).
+  pub fn fork(&mut self) -> Rng {
+    Rng::new(self.next_u64())
+  }
+
   /// Poisson-distributed count with mean lam (Knuth; lam stays around 1 here).
   pub fn poisson(&mut self, lam: f32) -> u32 {
     if lam <= 0.0 {
