@@ -212,7 +212,7 @@ helpers). Conventions and code style are documented in `AGENTS.md`.
   `~/.config/matrix-cam/crawl.txt` says otherwise, ...) and on/off modes (rain,
   BRB, a VHS tape look, you as a flickering blue hologram, the background blur, a
   full privacy blur, a live webcam behind you instead of the room: the ISS, the
-  Shibuya crossing, Abbey Road or Sněžka, via yt-dlp + ffmpeg, ...) are in a
+  Shibuya crossing or Abbey Road, via yt-dlp + ffmpeg, ...) are in a
   rofi menu on `$mod+Shift+m`, each with a fixed number (type it + Enter);
   `$mod+Ctrl+m` clears everything at once except the two blurs (a panic must
   not reveal the room), and `matrix-cam fx <id|number>` runs one from a terminal.

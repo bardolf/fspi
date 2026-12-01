@@ -24,7 +24,6 @@ import argparse
 import collections
 import fcntl
 import html
-import io
 import json
 import os
 import pwd
@@ -106,14 +105,13 @@ MENU = (
   ("bg_iss",   "29", "mode",   "🛰️", "Live behind me: ISS", "živě pozadí vesmír stanice země iss nasa"),
   ("bg_shibuya", "30", "mode", "🚦",  "Live behind me: Shibuya", "živě pozadí tokio japonsko křižovatka shibuya"),
   ("bg_abbey", "31", "mode",   "🚶",  "Live behind me: Abbey Road", "živě pozadí londýn přechod abbey road"),
-  ("bg_snezka", "32", "mode",  "🏔️", "Live behind me: Sněžka", "živě pozadí hory krkonoše sněžka kamera"),
   ("holo",     "33", "mode",   "💠",  "Hologram",        "hologram projekce modrý přenos star wars hvězdné války"),
 )
 KIND = {i: kind for i, _key, kind, *_ in MENU}
 
 # Live backgrounds: menu id -> (badge, source, search for the stream when the address
 # no longer works). YouTube live streams go through yt-dlp (their ids change when a stream
-# restarts, hence the search); an image is fetched again every minute.
+# restarts, hence the search).
 LIVE_BACKGROUNDS = {
   "bg_iss": ("ISS · NASA", "https://www.youtube.com/watch?v=ROboUHfPUrU",
              "ytsearch8:Live High-Definition Views from the International Space Station Official NASA Stream"),
@@ -121,7 +119,6 @@ LIVE_BACKGROUNDS = {
                  "ytsearch8:FNN いまの渋谷 スクランブル交差点 ライブカメラ"),
   "bg_abbey": ("Abbey Road · EarthCam", "https://www.youtube.com/watch?v=zMCea32gpmg",
                "ytsearch8:EarthCam Live Abbey Road Crossing London"),
-  "bg_snezka": ("Sněžka · spindleruv-mlyn.com", "https://api.spindleruv-mlyn.com/_kamera/cam17.jpg", None),
 }
 
 # Fireworks that write a word: menu id -> the word
@@ -2401,7 +2398,7 @@ class Shades:
     if self.cache[0] != width:  # pixel art: scaled with hard edges, remade only when the face size changes
       self.cache = (width, self.pixels.resize((width, int(width * len(SHADES) / len(SHADES[0]))), Image.NEAREST))
     glasses = self.cache[1]
-    eyes = top + 0.92 * fh  # the eye line: a third into the face box
+    eyes = top + 0.97 * fh  # the eye line: 42 % into the face box (the box takes in the forehead)
     y_on = eyes - glasses.height * 0.55
     if t < self.DROP:  # coming down at an even pace, like the original
       y = -glasses.height + (y_on + glasses.height) * t / self.DROP
@@ -3024,9 +3021,9 @@ class Hologram:
 # ---------------------------------------------------------------- live backgrounds
 class LiveBackground:
   """A live webcam behind you instead of the room (the person mask keeps you in front):
-  the ISS, the Shibuya crossing, Abbey Road or Sněžka. A worker thread brings the frames:
-  for a YouTube live stream yt-dlp finds the HLS address and ffmpeg decodes it, 10 frames
-  a second, already scaled and cropped to the picture; an image is fetched every minute.
+  the ISS, the Shibuya crossing or Abbey Road. A worker thread brings the frames: yt-dlp
+  finds the HLS address of the YouTube live stream and ffmpeg decodes it, 10 frames a
+  second, already scaled and cropped to the picture.
   When the stream drops it tries again; until the first frame arrives your own background
   stays. A small badge in the corner names the source. One at a time; on/off modes."""
 
@@ -3072,13 +3069,6 @@ class LiveBackground:
         self.proc = proc
       return True
 
-  def _cover(self, img):
-    """img scaled to cover the picture, the overflow cropped evenly."""
-    s = max(self.w / img.width, self.h / img.height)
-    img = img.resize((max(self.w, round(img.width * s)), max(self.h, round(img.height * s))), Image.BILINEAR)
-    x, y = (img.width - self.w) // 2, (img.height - self.h) // 2
-    return img.crop((x, y, x + self.w, y + self.h))
-
   @staticmethod
   def _stream(url, search):
     """The HLS address of a YouTube live stream; if the video is gone, the first live
@@ -3107,12 +3097,6 @@ class LiveBackground:
     w, h = self.w, self.h
     while not stop.is_set():
       try:
-        if not url.startswith("https://www.youtube.com/"):  # an image: again every minute
-          if not self._keep(stop, frame=self._cover(Image.open(io.BytesIO(urllib.request.urlopen(
-              urllib.request.Request(url, headers={"User-Agent": "matrix-cam/1.0"}), timeout=15).read())).convert("RGB"))):
-            return
-          stop.wait(60)
-          continue
         stream = self._stream(url, search)
         vf = f"fps={self.FPS},scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}"
         # -re: frames at the stream's own pace, not each HLS segment decoded in one burst
