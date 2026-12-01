@@ -26,6 +26,7 @@ TTF_FILES=(
     "MesloLGLDZNerdFont-Bold.ttf"
     "MesloLGLDZNerdFont-Italic.ttf"
     "MesloLGLDZNerdFont-Regular.ttf"
+    "MesloLGSNerdFontPropo-Regular.ttf" # waybar (style.css)
     "SymbolsNerdFont-Regular.ttf"
     "SymbolsNerdFontMono-Regular.ttf"
 )

@@ -8,8 +8,12 @@
  *   1.00rem = normal (13px at base 13, 11px at base 11)
  *   1.23rem = large  (16px at base 13, 14px at base 11)
  */
+/* Propo, ne Mono: Mono zmenší každou ikonu na šířku jednoho znaku (síť, CPU,
+ * paměť pak byly menší než text), Propo jí nechá přirozenou velikost i šířku.
+ * Písmena a číslice jsou v obou stejné (monospace), takže printf odsazení
+ * v gpu-info.sh dál drží šířku modulů. */
 * {
-    font-family: 'MesloLGS Nerd Font Mono', 'Noto Sans Mono', 'Font Awesome 6 Free', 'Font Awesome 6 Brands', monospace;
+    font-family: 'MesloLGS Nerd Font Propo', 'Noto Sans Mono', 'Font Awesome 6 Free', 'Font Awesome 6 Brands', monospace;
     font-size: 13px;
 }
 
@@ -211,9 +215,11 @@ button:hover {
     animation-direction: alternate;
 }
 
-/* Inhibitor (lid-switch + sleep) */
+/* Inhibitor (lid-switch + sleep). Oko je široká ikona, kterou Mono font
+   zmenšoval skoro na polovinu (proto dřív 1.5rem); v Propo je stejně velké
+   při 0.8rem. */
 #custom-inhibitor {
-    font-size: 1.5rem;
+    font-size: 0.8rem;
 }
 
 #custom-inhibitor.activated {
@@ -227,7 +233,7 @@ button:hover {
 /* Power profiles - built-in module */
 #power-profiles-daemon {
     padding-right: 12px;
-    font-size: 1.5rem;
+    font-size: 0.8rem; /* váhy, viz #custom-inhibitor */
 }
 
 #power-profiles-daemon.performance {
