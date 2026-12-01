@@ -395,17 +395,16 @@ check_file "$SCRIPT_DIR/optional/vmware/files/kvm-virt-on-demand.conf" \
 
 # =========================================================
 # Section 14: Optional - Matrix Cam (mirrors optional/matrix-cam/setup.sh)
-# The segmentation model is a pinned download verified by checksum in setup.sh,
-# not a repo file, so it is not checked here.
+# The models are pinned downloads verified by checksum in setup.sh, and the filter
+# binary is built from the repo (cargo), not copied, so neither is checked here.
 # Skipped silently if the optional component was never installed.
 # =========================================================
 
 print_section "Optional: Matrix Cam (v4l2loopback + filter)"
 
 MATRIXCAM_PAIRS=(
-  "optional/matrix-cam/matrix-cam.py"                      "$HOME/scripts/matrix-cam.py"
   "optional/matrix-cam/matrix-cam-ctl.sh"                  "$HOME/.local/bin/matrix-cam"
-  "optional/matrix-cam/files/matrix-cam.service"           "$HOME/.config/systemd/user/matrix-cam.service"
+  "optional/matrix-cam-rs/files/matrix-cam-rs.service"     "$HOME/.config/systemd/user/matrix-cam-rs.service"
   "optional/matrix-cam/files/60-bindings-matrix-cam.conf"  "$HOME/.config/sway/config.d/60-bindings-matrix-cam.conf"
   "optional/matrix-cam/files/98-v4l2loopback.conf"         "/etc/modprobe.d/98-v4l2loopback.conf"
 )
@@ -413,17 +412,6 @@ MATRIXCAM_PAIRS=(
 for ((i = 0; i < ${#MATRIXCAM_PAIRS[@]}; i += 2)); do
   check_file "$SCRIPT_DIR/${MATRIXCAM_PAIRS[i]}" "${MATRIXCAM_PAIRS[i + 1]}" true
 done
-
-# =========================================================
-# Section 15: Optional - Matrix Cam in Rust (mirrors optional/matrix-cam-rs/setup.sh)
-# The binary is built from the repo (cargo), not copied, so only the unit is checked.
-# Skipped silently if the optional component was never installed.
-# =========================================================
-
-print_section "Optional: Matrix Cam in Rust"
-
-check_file "$SCRIPT_DIR/optional/matrix-cam-rs/files/matrix-cam-rs.service" \
-  "$HOME/.config/systemd/user/matrix-cam-rs.service" true
 
 # =========================================================
 # Summary

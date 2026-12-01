@@ -4,7 +4,8 @@
 //!   matrix-cam.pid   PID of the running filter
 //!   matrix-cam.cmd   FIFO; every line written to it is an effect id from MENU
 //!   matrix-cam.menu  MENU as TSV with which modes are on, for the rofi menu
-//! MENU is the Python filter's, entry for entry (ids, numbers, kinds, labels, keywords).
+//! MENU is the Python filter's, entry for entry (ids, numbers, kinds, labels, keywords), plus
+//! the effects added since it was frozen (fx::pulp, fx::bush).
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
@@ -37,7 +38,12 @@ impl Kind {
 
 use Kind::*;
 
-/// (id, key, kind, emoji, label, keywords), as MENU in matrix-cam.py.
+/// (id, key, kind, emoji, label, keywords), as MENU in matrix-cam.py. key: the number typed
+/// in the menu (and `matrix-cam fx <key>`), fixed per entry so the fingers learn it: 0 is
+/// "clear", the effects that end by themselves take 1-19, everything switched on and off
+/// 20-33; a new entry takes the next free number of its block, and once that is full the
+/// next free number from 34 on (the menu sorts by kind first, so either way it lands in
+/// its own section).
 pub const MENU: &[(&str, &str, Kind, &str, &str, &str)] = &[
   ("clear", "0", Action, "🧹", "Clear all", "vše pryč vypnout čisto stop panika"),
   ("downpour", "1", Once, "⛈️", "Downpour", "liják průtrž burst"),
@@ -70,7 +76,10 @@ pub const MENU: &[(&str, &str, Kind, &str, &str, &str)] = &[
   ("bg_iss", "29", Mode, "🛰️", "Live behind me: ISS", "živě pozadí vesmír stanice země iss nasa"),
   ("bg_shibuya", "30", Mode, "🚦", "Live behind me: Shibuya", "živě pozadí tokio japonsko křižovatka shibuya"),
   ("bg_abbey", "31", Mode, "🚶", "Live behind me: Abbey Road", "živě pozadí londýn přechod abbey road"),
+  ("pulp", "32", Mode, "📕", "Pulp magazine cover", "pulp obálka časopis brak sešit rodokaps tisk retro čtyřicátky pulp fiction tarantino"),
   ("holo", "33", Mode, "💠", "Hologram", "hologram projekce modrý přenos star wars hvězdné války"),
+  ("chapter", "34", Once, "🎬", "Chapter title card", "kapitola titulek předěl střih deploy pátek pulp fiction tarantino"),
+  ("bush", "35", Mode, "🌳", "Into the bushes", "keře křoví keř živý plot schovat zmizet couvat nejsem tu pryč homer simpsons meme"),
 ];
 
 pub fn kind(id: &str) -> Option<Kind> {

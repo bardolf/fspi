@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# optional: Matrix Cam virtual camera: webcam + digital rain, blur, effects menu (v4l2loopback akmod)
-# installed: test -x "$HOME/.local/bin/matrix-cam"
+# optional: Matrix Cam virtual camera: webcam + digital rain, blur, effects menu (v4l2loopback akmod, Rust filter)
+# installed: test -x "$HOME/.local/bin/matrix-cam" && test -x "$HOME/.local/bin/matrix-cam-rs"
 set -euo pipefail
 
 STEP_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -10,7 +10,10 @@ source "$PROJECT_ROOT/lib/utils.sh"
 
 log_info "Optional: Matrix Cam (webcam -> digital rain -> v4l2loopback virtual camera)"
 
+# Filtr je Rust (optional/matrix-cam-rs); původní Python filtr leží zakonzervovaný
+# v python/ a neinstaluje se (python/README.md).
 LABEL="Matrix Cam"
+RS_DIR="$PROJECT_ROOT/optional/matrix-cam-rs"
 
 # --- Packages ---
 PACKAGES=(
@@ -21,11 +24,13 @@ PACKAGES=(
   # má i Fedorí ffmpeg-free). `ffmpeg` z RPM Fusion koliduje s nainstalovaným
   # ffmpeg-free a dnf bez --allowerasing skončí chybou.
   /usr/bin/ffmpeg
-  python3-numpy
-  python3-pillow
-  # Rozmazání pozadí: segmentace postavy (~1 ms na snímek na CPU).
+  rust
+  cargo
+  # Segmentace postavy a detekce obličeje. libonnxruntime z balíku Pythonu filtr
+  # načítá za běhu (ort, load-dynamic): netřeba onnxruntime-devel ani stahovat
+  # jinou knihovnu. Python sám se nespouští.
   python3-onnxruntime
-  # Půlšířková katakana pro znaky deště; bez ní skript spadne na samé číslice.
+  # Půlšířková katakana pro znaky deště
   google-noto-sans-mono-cjk-vf-fonts
   # Živá pozadí z YouTube (ISS, Shibuya, Abbey Road): najde adresu HLS přenosu.
   yt-dlp
@@ -199,16 +204,37 @@ fetch_model face \
   34cd7e60aeff28744c657de7a3dc64e872d506741de66987f3426f2b79f88017 \
   "$HOME/.local/share/matrix-cam/ultraface-RFB-320.onnx"
 
-# --- Filter (~/scripts) + `matrix-cam` command (~/.local/bin, on PATH) ---
-mkdir -p "$HOME/scripts" "$HOME/.local/bin"
-ensure_file_copy "$STEP_DIR/matrix-cam.py" "$HOME/scripts/matrix-cam.py"
+# --- The filter: build (in the repo, target/ is gitignored) and install the binary ---
+# cd, ne --manifest-path: .cargo/config.toml (target-cpu=native) cargo hledá od cwd
+log_info "Building matrix-cam-rs (cargo build --release; the first build fetches crates)"
+(cd "$RS_DIR" && cargo build --release --locked --quiet)
+BIN="$RS_DIR/target/release/matrix-cam-rs"
+mkdir -p "$HOME/.local/bin"
+if cmp -s "$BIN" "$HOME/.local/bin/matrix-cam-rs" 2>/dev/null; then
+  log_debug "matrix-cam-rs already up to date"
+else
+  log_info "Installing $HOME/.local/bin/matrix-cam-rs"
+  install -D -m 755 "$BIN" "$HOME/.local/bin/matrix-cam-rs"
+fi
+
+# --- `matrix-cam` command (~/.local/bin, on PATH) ---
 ensure_file_copy "$STEP_DIR/matrix-cam-ctl.sh" "$HOME/.local/bin/matrix-cam"
-for f in "$HOME/scripts/matrix-cam.py" "$HOME/.local/bin/matrix-cam"; do
-  [[ -x "$f" ]] || chmod +x "$f"
-done
+[[ -x "$HOME/.local/bin/matrix-cam" ]] || chmod +x "$HOME/.local/bin/matrix-cam"
 
 # --- systemd user unit (on demand, deliberately not enabled) ---
-ensure_file_copy "$STEP_DIR/files/matrix-cam.service" "$HOME/.config/systemd/user/matrix-cam.service"
+ensure_file_copy "$RS_DIR/files/matrix-cam-rs.service" "$HOME/.config/systemd/user/matrix-cam-rs.service"
+
+# --- The Python filter of earlier installs: gone (it is frozen in python/) ---
+if systemctl --user is-active --quiet matrix-cam.service 2>/dev/null; then
+  log_info "Stopping the old Python filter (matrix-cam.service)"
+  systemctl --user stop matrix-cam.service
+fi
+for f in "$HOME/.config/systemd/user/matrix-cam.service" "$HOME/scripts/matrix-cam.py"; do
+  if [[ -e "$f" ]]; then
+    log_info "Removing the old Python filter: $f"
+    rm -f "$f"
+  fi
+done
 systemctl --user daemon-reload
 
 # --- sway key bindings ---
@@ -219,5 +245,5 @@ log_info "Optional Matrix Cam setup complete"
 log_info "  Reload sway:   swaymsg reload"
 log_info "  Start / stop:  matrix-cam on | matrix-cam off   (then pick \"$LABEL\" in the app)"
 log_info "  Keys:          \$mod+Shift+m effects menu, \$mod+Ctrl+m clear all"
-log_info "  Tuning:        MATRIX_CAM_ARGS=\"...\" in ~/.config/matrix-cam/env (matrix-cam.py --help)"
-log_info "  Logs:          matrix-cam status / journalctl --user -u matrix-cam.service"
+log_info "  Tuning:        MATRIX_CAM_RS_ARGS=\"...\" in ~/.config/matrix-cam/env (matrix-cam-rs --help)"
+log_info "  Logs:          matrix-cam status / journalctl --user -u matrix-cam-rs.service"

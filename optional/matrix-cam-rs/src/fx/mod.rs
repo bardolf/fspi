@@ -1,11 +1,14 @@
-//! The effects of the Python filter (optional/matrix-cam/matrix-cam.py), ported one by one:
+//! The effects of the Python filter (optional/matrix-cam/python/matrix-cam.py), ported one by one:
 //! one struct per Python class, with the same names, constants, timing and drawing, on
 //! `canvas::Image` (in place where PIL returned a new picture). The main loop calls them in
-//! the Python main()'s order. Shared helpers live here.
+//! the Python main()'s order. Shared helpers live here. The Python filter is frozen (not
+//! installed any more); new effects, like `pulp`, are here only.
 
+pub mod bush;
 pub mod cards;
 pub mod particles;
 pub mod people;
+pub mod pulp;
 pub mod space;
 pub mod world;
 

@@ -193,10 +193,10 @@ helpers). Conventions and code style are documented in `AGENTS.md`.
   Tools and Autodesk Fusion included. Why VMware and not Wine/KVM, and the
   traps (btrfs NOCOW, `.vmem` without swap, host RAM): `vmware-win11-setup.md`.
   `optional/matrix-cam/` adds a "Matrix Cam" virtual
-  camera: v4l2loopback (akmod) fed by a Python filter that mirrors the real
-  webcam, blurs the background (MediaPipe selfie segmentation via onnxruntime)
-  and overlays occasional Matrix digital rain. Start/stop is a deliberate
-  `matrix-cam on|off` (apps must then pick "Matrix Cam"; the filter takes the
+  camera: v4l2loopback (akmod) fed by a filter in Rust (`optional/matrix-cam-rs`,
+  one binary) that mirrors the real webcam, blurs the background (MediaPipe selfie
+  segmentation via onnxruntime) and overlays occasional Matrix digital rain.
+  Start/stop is a deliberate `matrix-cam on|off` (apps must then pick "Matrix Cam"; the filter takes the
   real camera and the CPU only while one of them shows it). The effects (rain
   on/off, a downpour, code vision that turns
   the whole picture into flowing code, fireworks behind you, fireworks that
@@ -219,13 +219,14 @@ helpers). Conventions and code style are documented in `AGENTS.md`.
   Installing the akmod pulls `kernel-devel-matched`, which drags in only the
   core of the newest kernel when the running one is behind; `setup.sh`
   completes such a kernel, otherwise it would boot without most drivers.
-  `optional/matrix-cam-rs/` is the same filter rewritten in Rust as one binary
-  (V4L2 by hand, zune-jpeg, onnxruntime via `ort`, the effects on a small PIL-like
-  toolkit), with all the effects and the same menu, run as `matrix-cam-rs.service`
-  (`Conflicts=` with the Python one): `matrix-cam on rs` starts it, plain
-  `matrix-cam on` the Python one. It needs a third of the CPU and a ninth of the memory;
-  the measurements, and why (onnxruntime's thread spinning, the two ffmpegs), are
-  in its `README.md`.
+  The filter began in Python (PIL, numpy, two ffmpegs); the Rust rewrite (V4L2
+  by hand, zune-jpeg, onnxruntime via `ort`, the effects on a small PIL-like
+  toolkit) needs a third of the CPU and a ninth of the memory (measurements and
+  why in `optional/matrix-cam-rs/README.md`), so the Python filter is frozen in
+  `optional/matrix-cam/python/` and no longer installed. New effects go to Rust
+  alone: chapter title cards, a pulp magazine cover mode (halftone print on
+  yellowed paper), and backing slowly into a hedge until its leaves close over you
+  (on/off: off brings you back).
 - **RustDesk**: `steps/19b_rustdesk.sh` installs the upstream RPM but keeps the
   machine outgoing-only — it disables `rustdesk.service` from boot and sets
   RustDesk's own `stop-service` flag, so just opening the GUI does not register

@@ -1,19 +1,19 @@
 [Unit]
-Description=Matrix Cam in Rust: webcam with Matrix rain and the effects menu on the v4l2loopback device
+Description=Matrix Cam: webcam with Matrix rain and the effects menu on the v4l2loopback device
 Documentation=file://%h/projects/fspi/optional/matrix-cam-rs/README.md
-# The same loopback device and real camera as the Python filter: starting one stops the other
-Conflicts=matrix-cam.service
-After=matrix-cam.service
 
-# On demand only (no [Install]). Uses the real camera (and the CPU) only while an app
-# reads the Matrix Cam device; otherwise it idles with a black picture.
+# On demand only (no [Install]): `matrix-cam on|off` (~/.local/bin/matrix-cam). Uses the
+# real camera (and the CPU) only while an app reads the Matrix Cam device; otherwise it
+# idles with a black picture.
 [Service]
 Type=notify
 NotifyAccess=main
-# Options, e.g. MATRIX_CAM_RS_ARGS="--rain --blur 16" (see matrix-cam-rs --help), in the
-# same env file as the Python filter's, which also holds what the effects read
-# (MATRIX_CAM_NAME, MATRIX_CAM_ROLE, MATRIX_CAM_MEME); `matrix-cam off && matrix-cam on`
-# to apply. `matrix-cam on rs` starts this unit (`matrix-cam on` the Python one).
+# Options, e.g. MATRIX_CAM_RS_ARGS="--rain --blur 16" (see matrix-cam-rs --help), in an
+# env file that also holds what the effects read: MATRIX_CAM_NAME (default: the account's
+# full name) and MATRIX_CAM_ROLE for the name tag, MATRIX_CAM_MEME="TOP|BOTTOM" for the
+# meme caption, MATRIX_CAM_PULP="TITLE|BLURB" for the pulp cover; `matrix-cam off &&
+# matrix-cam on` to apply. Read at every run: ~/.config/matrix-cam/crawl.txt (the opening
+# titles) and ~/.config/matrix-cam/chapters.txt (the chapter cards).
 Environment=MATRIX_CAM_RS_ARGS=
 EnvironmentFile=-%h/.config/matrix-cam/env
 ExecStart=%h/.local/bin/matrix-cam-rs $MATRIX_CAM_RS_ARGS

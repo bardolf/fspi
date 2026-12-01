@@ -9,7 +9,9 @@ use crate::control::{self, Kind};
 use crate::face::{FaceTrack, Head};
 use crate::fx::cards::{Away, Caption, CodeState, CodeVision, DejaVu, NameTag, STAMPS, Shades, Stamp};
 use crate::fx::particles::{Confetti, Fireworks, MindBlown, WORDS, WordFireworks};
+use crate::fx::bush::Bush;
 use crate::fx::people::{Clones, Hallelujah, Privacy, ShipComputer, VHS, Winter, Witness};
+use crate::fx::pulp::{Chapter, Pulp};
 use crate::fx::space::{Crawl, Hologram, Hyperspace};
 use crate::fx::world::{LIVE_BACKGROUNDS, LiveBackground, OnFire, Ticker};
 use crate::fx::{Shake, tint};
@@ -65,6 +67,9 @@ pub struct Effects {
   hyper: Hyperspace,
   crawl: Crawl,
   holo: Hologram,
+  chapter: Chapter,
+  pulp: Pulp,
+  bush: Bush,
 }
 
 impl Effects {
@@ -118,6 +123,9 @@ impl Effects {
       hyper: Hyperspace::new(w, h, fps, rng.fork()),
       crawl: Crawl::new(w, h, fps, rng.fork()),
       holo: Hologram::new(w, h, fps, rng.fork()),
+      chapter: Chapter::new(w, h, fps, rng.fork()),
+      pulp: Pulp::new(w, h, rng.fork()),
+      bush: Bush::new(w, h, fps, rng.fork()),
     })
   }
 
@@ -164,6 +172,8 @@ impl Effects {
     self.hyper.stop();
     self.crawl.stop();
     self.holo.stop(); // at once, like the ship computer
+    self.chapter.stop();
+    self.bush.stop(); // at once: out of the hedge, the room back
   }
 
   /// Nobody watching (or the end): stop what runs on its own, the live background's
@@ -222,6 +232,7 @@ impl Effects {
       "onfire" => self.onfire.trigger(),
       "hyper" => self.hyper.trigger(),
       "crawl" => self.crawl.trigger(),
+      "chapter" => self.chapter.trigger(),
       "clear" => {
         self.stop_effects();
         let on: Vec<&'static str> = self.modes.iter().filter(|(id, on)| **on && control::kind(id) == Some(Kind::Mode)).map(|(id, _)| *id).collect();
@@ -270,6 +281,10 @@ impl Effects {
     self.crawl.step();
     self.holo.on = self.on("holo");
     self.holo.step();
+    self.chapter.step();
+    self.pulp.on = self.on("pulp");
+    self.bush.on = self.on("bush");
+    self.bush.step();
 
     let live_id = LIVE_BACKGROUNDS.iter().map(|b| b.0).find(|id| self.on(id));
     self.live.set(live_id);
@@ -285,7 +300,7 @@ impl Effects {
       || self.halo.active()
       || self.winter.active()
       || self.clones.active()
-      || self.onfire.active() || has_live || self.hyper.active() || self.crawl.active() || (fx && self.rain_behind);
+      || self.onfire.active() || has_live || self.hyper.active() || self.crawl.active() || self.pulp.active() || (fx && self.rain_behind);
     let blur = inp.bg.filter(|_| self.on("blur"));
     let any = self.code.active()
       || self.fw.active()
@@ -310,7 +325,10 @@ impl Effects {
       || self.live.active()
       || self.hyper.active()
       || self.crawl.active()
-      || self.holo.active();
+      || self.holo.active()
+      || self.chapter.active()
+      || self.pulp.active()
+      || self.bush.active();
     if !(fx || blur.is_some() || behind || any) {
       return;
     }
@@ -328,8 +346,8 @@ impl Effects {
     }
     let person = Gray::from_vec(crate::seg::MW, crate::seg::MH, inp.mask.to_vec()).resize(w, h, Filter::Bilinear);
     let head = self.track.head(Some(&person));
-    // the camera as it is, for the ship computer and the clones
-    let raw = (self.ship.active() || self.clones.active()).then(|| img.clone());
+    // the camera as it is, for the ship computer, the clones and the bush
+    let raw = (self.ship.active() || self.clones.active() || self.bush.active()).then(|| img.clone());
     if fx {
       tint(img, tint_k);
     }
@@ -348,6 +366,10 @@ impl Effects {
         }
         None => img.clone(), // blur off: a sharp background, just to draw behind the person
       };
+      if self.pulp.active() {
+        // the cover's art instead of the room (the rest is drawn over it)
+        self.pulp.behind(&mut bg);
+      }
       if fx && self.rain_behind {
         self.ren.overlay(&mut bg.px, &self.st);
       }
@@ -378,6 +400,10 @@ impl Effects {
       }
       bg.composite(img, &person);
       *img = bg;
+    }
+    if self.bush.active() {
+      // the hedge instead of the room, you backing into it
+      self.bush.render(img, raw.as_ref().unwrap(), &person, head);
     }
     if self.holo.active() {
       // you as light, the room dark
@@ -442,6 +468,14 @@ impl Effects {
     }
     if self.away.active() {
       self.away.render(img);
+    }
+    if self.chapter.active() {
+      // the title card instead of the picture
+      self.chapter.render(img);
+    }
+    if self.pulp.active() {
+      // printed: everything above
+      self.pulp.render(img);
     }
     if self.vhs.active() {
       // the look of everything above
