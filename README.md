@@ -214,8 +214,8 @@ helpers). Conventions and code style are documented in `AGENTS.md`.
   full privacy blur, a live webcam behind you instead of the room: the ISS, the
   Shibuya crossing or Abbey Road, via yt-dlp + ffmpeg, ...) are in a
   rofi menu on `$mod+Shift+m`, each with a fixed number (type it + Enter);
-  `$mod+Ctrl+m` clears everything at once except the two blurs (a panic must
-  not reveal the room), and `matrix-cam fx <id|number>` runs one from a terminal.
+  `$mod+Ctrl+m` clears everything at once except the two blurs and the mirror
+  (a panic must not reveal the room), and `matrix-cam fx <id|number>` runs one from a terminal.
   Installing the akmod pulls `kernel-devel-matched`, which drags in only the
   core of the newest kernel when the running one is behind; `setup.sh`
   completes such a kernel, otherwise it would boot without most drivers.

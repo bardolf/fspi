@@ -170,9 +170,10 @@ menu() {
 
   # Always the same order, so the eye learns where things are, each part by number: the
   # effects (0 "Clear all" first), then everything switched on and off. The filters
-  # (the two blurs) are the ones Clear all leaves on: it must never reveal the room.
+  # (the two blurs, the mirror) are the ones Clear all leaves as they are: it must never
+  # reveal the room.
   section "" "once action"
-  section "On/off · Clear all switches them off, except the two blurs" "mode filter"
+  section "On/off · Clear all switches them off, except the blurs and the mirror" "mode filter"
   ((${#active[@]})) && opts+=(-a "$(IFS=,; echo "${active[*]}")")
   # tall enough for the whole menu at once (rofi shows 15 rows by default), at most 30
   opts+=(-l "$((${#rows[@]} < 30 ? ${#rows[@]} : 30))")

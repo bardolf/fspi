@@ -81,6 +81,11 @@ pub const MENU: &[(&str, &str, Kind, &str, &str, &str)] = &[
   ("chapter", "34", Once, "🎬", "Chapter title card", "kapitola titulek předěl střih deploy pátek pulp fiction tarantino"),
   ("bush", "35", Mode, "🌳", "Into the bushes", "keře křoví keř živý plot schovat zmizet couvat nejsem tu pryč homer simpsons meme"),
   ("clock", "36", Mode, "🕰️", "Flip clock on the wall", "hodiny čas překlápěcí lamely flip clock nádraží zeď roh mechanické"),
+  // You and the room flipped left to right, as in a mirror (the effects are drawn after,
+  // so they read the right way round either way). Off: others see you as the camera does.
+  // Teams mirrors your own preview (and on Linux that cannot be switched off): what you
+  // see there is the other way round from what others see.
+  ("mirror", "37", Filter, "🪞", "Mirror the camera", "zrcadlení zrcadlo zrcadlit otočit převrátit stranově mirror flip teams"),
 ];
 
 pub fn kind(id: &str) -> Option<Kind> {

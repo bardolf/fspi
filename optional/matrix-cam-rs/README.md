@@ -31,7 +31,7 @@ in `~/.config/matrix-cam/env`, next to what the effects read (`MATRIX_CAM_NAME` 
 `~/.config/matrix-cam/crawl.txt`, the chapter cards `~/.config/matrix-cam/chapters.txt`
 (a `Kapitola třetí|Deploy v pátek` per line, the next one each run). The options:
 `--rain` (start with the rain on), `--rain-behind`, `--downpour-every S`, `--blur R`
-(0 = start with the blur off), `--no-mirror`, `--stats` (ms per step every 5 s),
+(0 = start with the blur off), `--mirror` (start mirrored; 🪞 37 in the menu switches it), `--stats` (ms per step every 5 s),
 `--ort-spin`, `--threads N`, `-i CAMERA`, `-o LOOPBACK` (`matrix-cam-rs --help`).
 
 Without a camera, for testing: `-i scene.ppm` (a still picture as the camera, paced

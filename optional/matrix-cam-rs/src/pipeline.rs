@@ -21,7 +21,7 @@ use crate::rng::Rng;
 
 /// One frame as the reader thread hands it over.
 pub struct Input<'a> {
-  /// the camera picture (mirrored), drawn on in place: the output
+  /// the camera picture (mirrored when the mirror is on), drawn on in place: the output
   pub img: &'a mut Rgb,
   /// the person mask at model size (seg::MW x seg::MH)
   pub mask: &'a [u8],

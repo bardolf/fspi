@@ -79,7 +79,7 @@ struct Args {
 
 const USAGE: &str = "usage: matrix-cam-rs [-i CAMERA|still.ppm] [-o LOOPBACK|out.y4m] [--label L] [--size WxH]
   [--fps N] [--font-size N] [--blur R (0 = start with the blur off)] [--rain] [--rain-behind]
-  [--downpour-every S] [--no-mirror] [--model ONNX] [--face-model ONNX] [--threads N]
+  [--downpour-every S] [--mirror] [--model ONNX] [--face-model ONNX] [--threads N]
   [--ort-spin] [--ort-lib LIB] [--stats] [--seed N] [--frames N] [--script FRAME:CMD,...]";
 
 fn parse_args() -> Result<Args> {
@@ -95,7 +95,7 @@ fn parse_args() -> Result<Args> {
     blur: 12.0,
     rain: false,
     downpour_every: 0.0,
-    mirror: true,
+    mirror: false,
     model: PathBuf::from(&home).join(".local/share/matrix-cam/selfie_segmentation_landscape.onnx"),
     face_model: PathBuf::from(&home).join(".local/share/matrix-cam/ultraface-RFB-320.onnx"),
     rain_behind: false,
@@ -133,6 +133,8 @@ fn parse_args() -> Result<Args> {
         }
       }
       "--downpour-every" => a.downpour_every = val()?.parse()?,
+      // start mirrored (the menu's 🪞 switches it); --no-mirror: the default, still taken
+      "--mirror" => a.mirror = true,
       "--no-mirror" => a.mirror = false,
       "--model" => a.model = val()?.into(),
       "--threads" => a.threads = val()?.parse()?,
@@ -214,6 +216,9 @@ struct Frame {
 struct Wants {
   blur: AtomicBool,
   face_every_frame: AtomicBool,
+  /// the camera picture flipped left to right first (everything else is drawn on it, so
+  /// the effects read the right way round either way)
+  mirror: AtomicBool,
 }
 
 /// Where the frames come from: the camera, or a still picture (testing).
@@ -405,7 +410,7 @@ fn reader(
           }
           Err(e) => break Some(e),
         }
-        if args.mirror && matches!(src, Source::Camera(_)) {
+        if wants.mirror.load(Ordering::Relaxed) && matches!(src, Source::Camera(_)) {
           img::mirror(&mut fr.rgb.px, w);
         }
         let t1 = Instant::now();
@@ -499,6 +504,7 @@ fn run(args: Args) -> Result<()> {
 
   let mut rng = args.seed.map(rng::Rng::new).unwrap_or_else(rng::Rng::from_time);
   let mut fx = pipeline::Effects::new(w, h, args.fps as f32, args.font_size, rng.fork(), args.blur > 0.0, args.rain, args.rain_behind, facedet.is_some())?;
+  fx.modes.insert("mirror", args.mirror);
   let wants = Wants::default();
 
   let mut sink = Out::open(&output, w, h, args.fps)?;
@@ -581,6 +587,7 @@ fn run(args: Args) -> Result<()> {
         break Ok(());
       }
       wants.blur.store(fx.modes["blur"], Ordering::Relaxed);
+      wants.mirror.store(fx.modes["mirror"], Ordering::Relaxed);
       wants.face_every_frame.store(fx.face_every_frame(), Ordering::Relaxed);
       let watched = gate.wanted();
       let wait = if watched { Duration::from_secs(1) / args.fps } else { Duration::from_millis(500) };
