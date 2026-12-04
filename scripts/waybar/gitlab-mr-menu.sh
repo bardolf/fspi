@@ -4,21 +4,33 @@
 # filters. The last row opens the ni_group MR list sorted by GitLab.
 #
 # Reads the list gitlab-mr-status.sh leaves behind on every bar refresh (20 s),
-# so it comes up instantly; it asks GitLab itself only when that list is
-# missing or old (bar not running, VPN was down).
+# so it comes up instantly. When the bar's last try failed (VPN down) the
+# header says so, with the time of the list shown. GitLab is asked here only
+# when nobody has tried for a while (bar not running).
 set -euo pipefail
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-MENU_FILE="${XDG_RUNTIME_DIR:-/tmp}/waybar-gitlab-mrs/menu.tsv"
+MR_DIR="${XDG_RUNTIME_DIR:-/tmp}/waybar-gitlab-mrs"
+MENU_FILE="$MR_DIR/menu.tsv"
+UNREACHABLE_FILE="$MR_DIR/unreachable" # exists while the last try failed
 GROUP_URL="https://devops.cetin/groups/it/ni_group/-/merge_requests?state=opened"
 STALE_AFTER=120
 
-menu_age() {
-  echo $(($(date +%s) - $(stat -c %Y "$MENU_FILE")))
+# Seconds since GitLab was last asked, whatever the answer.
+since_last_try() {
+  local newest=0 f t
+  for f in "$MENU_FILE" "$UNREACHABLE_FILE"; do
+    [[ -f "$f" ]] || continue
+    t=$(stat -c %Y "$f")
+    if ((t > newest)); then newest=$t; fi
+  done
+  echo $(($(date +%s) - newest))
 }
 
-if [[ ! -f "$MENU_FILE" ]] || (($(menu_age) > STALE_AFTER)); then
-  "$HERE/gitlab-mr-status.sh" >/dev/null || true
+# The bar retries every 20 s by itself, so a recent failure is not retried here
+# (glab gives up on a hung VPN only after ~5 s, every click would wait for it).
+if (($(since_last_try) > STALE_AFTER)); then
+  timeout 15 "$HERE/gitlab-mr-status.sh" >/dev/null || true
 fi
 
 rows=() urls=()
@@ -34,10 +46,12 @@ rows+=('<span alpha="55%">   all open MRs in ni_group</span>')
 urls+=("$GROUP_URL")
 
 mesg="Enter: open in browser — Esc: close"
-if [[ ! -f "$MENU_FILE" ]]; then
-  mesg="GitLab unreachable — $mesg"
-elif (($(menu_age) > STALE_AFTER)); then
-  mesg="GitLab unreachable, list is $(($(menu_age) / 60)) min old — $mesg"
+if [[ -f "$UNREACHABLE_FILE" || ! -f "$MENU_FILE" ]]; then
+  if [[ -f "$MENU_FILE" ]]; then
+    mesg="<b>GitLab unreachable (VPN down?)</b> — list from $(date -r "$MENU_FILE" +%H:%M) — $mesg"
+  else
+    mesg="<b>GitLab unreachable (VPN down?)</b> — $mesg"
+  fi
 elif ((n_mrs == 0)); then
   mesg="Nothing waiting on you — $mesg"
 fi

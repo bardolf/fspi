@@ -11,7 +11,8 @@
 # Uses Nerd Font icons
 #
 # Also leaves the same MRs, with their URLs, in $TMPDIR_BASE/menu.tsv for the
-# rofi picker gitlab-mr-menu.sh (waybar click, $mod+m).
+# rofi picker gitlab-mr-menu.sh (waybar click, $mod+m), and $TMPDIR_BASE/unreachable
+# while the last try failed (VPN down), so the picker can say so.
 
 set -euo pipefail
 
@@ -29,13 +30,15 @@ cleanup() {
 }
 
 output_error() {
-    printf '{"text":" N/A","tooltip":"GitLab unreachable","class":"error"}\n'
+    touch "$UNREACHABLE_FILE"
+    printf '{"text":" N/A","tooltip":"GitLab unreachable (VPN down?)","class":"error"}\n'
     exit 0
 }
 
 # Create a unique working directory
 mkdir -p "$TMPDIR_BASE"
 export MENU_FILE="$TMPDIR_BASE/menu.tsv"
+export UNREACHABLE_FILE="$TMPDIR_BASE/unreachable"
 export WORK_DIR
 WORK_DIR=$(mktemp -d "$TMPDIR_BASE/run.XXXXXX")
 trap cleanup EXIT
@@ -267,6 +270,10 @@ with open(MENU_FILE + ".tmp", "w") as fh:
             row += f'<span alpha="55%">  · {html.escape(note)}</span>'
         fh.write(f"{row}\t{m['url']}\n")
 os.replace(MENU_FILE + ".tmp", MENU_FILE)
+try:
+    os.remove(os.environ["UNREACHABLE_FILE"])
+except FileNotFoundError:
+    pass
 
 output = json.dumps({"text": text, "tooltip": tooltip, "class": css_class}, ensure_ascii=False)
 print(output)
