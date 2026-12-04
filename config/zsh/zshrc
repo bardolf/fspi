@@ -41,6 +41,9 @@ SAVEHIST=500000
 alias k=kubectl
 alias open='xdg-open'
 alias icat='kitten icat'
+# Claude Code s druhým účtem: vlastní login v ~/.claude-private, zbytek sdílený
+# s ~/.claude (steps/19c_claude_code.sh). Prosté `claude` zůstává na ~/.claude.
+alias claude-private='CLAUDE_CONFIG_DIR=$HOME/.claude-private claude'
 
 # Yazi: `y` wrapper that cd's the shell into Yazi's last CWD on exit
 function y() {

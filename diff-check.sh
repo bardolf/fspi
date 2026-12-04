@@ -288,6 +288,34 @@ else
 fi
 
 # =========================================================
+# Section 7c: claude-private shared links (mirrors steps/19c_claude_code.sh)
+# ~/.claude-private shares these with ~/.claude through symlinks. A real file
+# in place of a link means the two accounts no longer share it.
+# =========================================================
+
+print_section "Claude Code: claude-private shared links"
+
+CLAUDE_PRIVATE_DIR="$HOME/.claude-private"
+CLAUDE_SHARED_ITEMS=(settings.json settings.local.json projects history.jsonl file-history paste-cache)
+
+for item in "${CLAUDE_SHARED_ITEMS[@]}"; do
+  [[ -e "$HOME/.claude/$item" ]] || continue
+  ((total++)) || true
+  link="$CLAUDE_PRIVATE_DIR/$item"
+  if [[ -L "$link" && "$(readlink "$link")" == "$HOME/.claude/$item" ]]; then
+    log_debug "[OK]      $link"
+  elif [[ ! -e "$link" && ! -L "$link" ]]; then
+    ((missing_count++)) || true
+    echo -e "  ${COLOR_ERROR}[MISSING]${COLOR_RESET} $link"
+    echo "            # re-run: bash \"$SCRIPT_DIR/steps/19c_claude_code.sh\""
+  else
+    ((diff_count++)) || true
+    echo -e "  ${COLOR_WARN}[DIFF]${COLOR_RESET}    $link (not a link to ~/.claude/$item)"
+    echo "            # re-run: bash \"$SCRIPT_DIR/steps/19c_claude_code.sh\""
+  fi
+done
+
+# =========================================================
 # Section 8: Optional - Dropbox sync (mirrors optional/dropbox/setup.sh)
 # Skipped silently if the optional component was never installed.
 # =========================================================
