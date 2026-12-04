@@ -179,6 +179,10 @@ bindsym Mod1+Shift+Tab focus prev sibling
   # ?: Clipboard history (Delete removes an entry)
   bindsym Ctrl+$mod+v exec ~/scripts/clipboard_history.sh
 
+  # GitLab MRs from the waybar module in rofi; Enter opens the MR
+  # ?: GitLab: my merge requests (review, approved, threads, pending)
+  bindsym $mod+m exec ~/scripts/waybar/gitlab-mr-menu.sh
+
   # Switch the current container between different layout styles
   bindsym $mod+s layout stacking
   bindsym $mod+t layout tabbed

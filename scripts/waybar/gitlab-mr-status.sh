@@ -9,6 +9,9 @@
 #   4.  My authored MRs pending approval (not assigned to me = ball in reviewer's court)
 #
 # Uses Nerd Font icons
+#
+# Also leaves the same MRs, with their URLs, in $TMPDIR_BASE/menu.tsv for the
+# rofi picker gitlab-mr-menu.sh (waybar click, $mod+m).
 
 set -euo pipefail
 
@@ -32,6 +35,7 @@ output_error() {
 
 # Create a unique working directory
 mkdir -p "$TMPDIR_BASE"
+export MENU_FILE="$TMPDIR_BASE/menu.tsv"
 export WORK_DIR
 WORK_DIR=$(mktemp -d "$TMPDIR_BASE/run.XXXXXX")
 trap cleanup EXIT
@@ -64,6 +68,9 @@ def parse_mrs(path):
     return [{'pid': m['project_id'], 'iid': m['iid'],
              'ref': m['references']['full'].replace('it/ni_group/', ''),
              'title': m['title'][:70],
+             'url': m['web_url'],
+             'author': m['author']['name'],
+             'reviewers': [r['name'] for r in m.get('reviewers', [])],
              'assignees': [a['username'] for a in m.get('assignees', [])]}
             for m in data if not m.get('draft', False)]
 
@@ -133,7 +140,7 @@ done
 # ============================================
 
 python3 << 'PYEOF'
-import json, os
+import html, json, os
 
 WORK_DIR = os.environ["WORK_DIR"]
 GITLAB_USER = "mi077548"
@@ -243,6 +250,23 @@ else:
 tooltip = "\n\n".join(tooltip_parts)
 
 css_class = "has-mrs" if (n1 + n2 + n3) > 0 else "no-mrs"
+
+# --- Rofi menu: one "pango row<TAB>url" line per MR, ball-in-my-court first ---
+entries = (
+    [("\ue725", "review", m, m["author"]) for m in waiting_review]
+    + [("\uf075", "threads", m, f"{m['unresolved']} unresolved") for m in my_unresolved]
+    + [("\uf00c", "approved", m, "") for m in my_approved]
+    + [("\uf417", "pending", m, ", ".join(m["reviewers"])) for m in my_pending_approval]
+)
+ref_w = max((len(m["ref"]) for _, _, m, _ in entries), default=0)
+MENU_FILE = os.environ["MENU_FILE"]
+with open(MENU_FILE + ".tmp", "w") as fh:
+    for icon, label, m, note in entries:
+        row = html.escape(f"{icon}  {label:<9}{m['ref']:<{ref_w}}  {m['title']}".replace("\t", " "))
+        if note:
+            row += f'<span alpha="55%">  · {html.escape(note)}</span>'
+        fh.write(f"{row}\t{m['url']}\n")
+os.replace(MENU_FILE + ".tmp", MENU_FILE)
 
 output = json.dumps({"text": text, "tooltip": tooltip, "class": css_class}, ensure_ascii=False)
 print(output)

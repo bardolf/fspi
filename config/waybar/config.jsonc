@@ -256,8 +256,8 @@
         "exec": "~/scripts/waybar/gitlab-mr-status.sh",
         "return-type": "json",
         "interval": 20,
-        // MR homepage lists authored, assigned and review-requested MRs in one view
-        "on-click": "xdg-open https://devops.cetin/dashboard/merge_requests",
+        // rofi list of the counted MRs, Enter opens one (also $mod+m)
+        "on-click": "~/scripts/waybar/gitlab-mr-menu.sh",
         "tooltip": true
     },
     "custom/media": {
