@@ -65,14 +65,11 @@ PACKAGES=(
   krita
   kitty-kitten
   zoxide
-  vdirsyncer
-  python3-aiohttp-oauthlib
   # D-Bus + GLib bindingy pro scripts/waybar/jbl-anc.py (BlueZ GATT). Teď je
   # tahají jen závislosti (dnf-plugins-core → dbus, firewalld → gobject-base);
   # cairo část python3-gobject skript nepotřebuje.
   python3-dbus
   python3-gobject-base
-  khal
   rclone
   ghostty
   tuned-ppd

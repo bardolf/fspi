@@ -55,8 +55,7 @@ Three layers stacked top-down:
      flatpaks, aliases, sysrq, swap, earlyoom, timezone, VS Code, fonts)
    - `10–19` tools fetched/built out of band (LazyVim, gsettings, Docker,
      vpn-slice, wayfreeze, Satty, yazi)
-   - `20–29` config deployment, color schemes, desktop entries, zsh, calendar
-     sync
+   - `20–29` config deployment, color schemes, desktop entries, zsh
    - `30+` user scripts and finishing touches
 3. **`config/`, `scripts/`, `files/`** — payload. Mostly inert; deployed by a
    couple of dispatcher steps.
@@ -69,7 +68,7 @@ copy the bulk of the payload. Specifically, `20_config.sh` defines a
 means appending a pair there.
 
 **`diff-check.sh` mirrors these lists.** Section 1 of `diff-check.sh`
-(`CONFIG_PAIRS`) and Sections 2–4 (Scripts, Desktop entries, Calendar sync)
+(`CONFIG_PAIRS`) and Sections 2–3 (Scripts, Desktop entries)
 must be kept in sync with the matching steps. When you add a file to
 `steps/20_config.sh` or `steps/30_scripts.sh`, also add it to
 `diff-check.sh` or drift detection will silently miss it.

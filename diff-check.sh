@@ -214,23 +214,6 @@ for file in "$ICONS_SRC"/*.png "$ICONS_SRC"/*.svg "$ICONS_SRC"/*.xpm; do
 done
 
 # =========================================================
-# Section 4: Calendar sync (mirrors steps/25_calendar_sync.sh)
-# =========================================================
-
-print_section "Calendar sync (vdirsyncer + khal + systemd)"
-
-CALENDAR_PAIRS=(
-  "config/vdirsyncer/config" "$HOME/.config/vdirsyncer/config"
-  "config/khal/config" "$HOME/.config/khal/config"
-  "files/systemd/vdirsyncer.service" "$HOME/.config/systemd/user/vdirsyncer.service"
-  "files/systemd/vdirsyncer.timer" "$HOME/.config/systemd/user/vdirsyncer.timer"
-)
-
-for ((i = 0; i < ${#CALENDAR_PAIRS[@]}; i += 2)); do
-  check_file "$SCRIPT_DIR/${CALENDAR_PAIRS[i]}" "${CALENDAR_PAIRS[i + 1]}"
-done
-
-# =========================================================
 # Section 5: Audio card profile guard (mirrors steps/31_audio_guard.sh)
 # =========================================================
 
@@ -439,6 +422,25 @@ MATRIXCAM_PAIRS=(
 
 for ((i = 0; i < ${#MATRIXCAM_PAIRS[@]}; i += 2)); do
   check_file "$SCRIPT_DIR/${MATRIXCAM_PAIRS[i]}" "${MATRIXCAM_PAIRS[i + 1]}" true
+done
+
+# =========================================================
+# Section 15: Optional - Calendar sync (mirrors optional/calendar-sync/setup.sh)
+# OAuth client id/secret and token are secrets (secrets.list), not checked.
+# Skipped silently if the optional component was never installed.
+# =========================================================
+
+print_section "Optional: Calendar sync (vdirsyncer + khal + systemd)"
+
+CALENDAR_PAIRS=(
+  "optional/calendar-sync/files/vdirsyncer/config"           "$HOME/.config/vdirsyncer/config"
+  "optional/calendar-sync/files/khal/config"                 "$HOME/.config/khal/config"
+  "optional/calendar-sync/files/systemd/vdirsyncer.service"  "$HOME/.config/systemd/user/vdirsyncer.service"
+  "optional/calendar-sync/files/systemd/vdirsyncer.timer"    "$HOME/.config/systemd/user/vdirsyncer.timer"
+)
+
+for ((i = 0; i < ${#CALENDAR_PAIRS[@]}; i += 2)); do
+  check_file "$SCRIPT_DIR/${CALENDAR_PAIRS[i]}" "${CALENDAR_PAIRS[i + 1]}" true
 done
 
 # =========================================================

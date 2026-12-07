@@ -69,7 +69,7 @@ touches.
   mise `postinstall` hook in `config/mise/config.toml`, since Temurin ships its
   own `cacerts` and ignores the system trust store).
 - **20–29** — config files into `~/.config/`, nvim settings, color schemes,
-  desktop icons, zsh, calendar sync (vdirsyncer + khal + systemd timers).
+  desktop icons, zsh.
 - **30+** — user scripts into `~/scripts/`.
 
 ## Drift check
@@ -94,7 +94,7 @@ Useful before committing local tweaks back upstream, or after running
 `secrets.list` is the inventory of passwords, tokens and keys that `install.sh`
 cannot deploy — path and purpose only, never the content. `copy` entries move
 between machines: `pull` never overwrites, a local file that differs is only
-reported (placeholder templates seeded by the steps, e.g. step 25's
+reported (placeholder templates seeded by the steps, e.g. optional/calendar-sync's
 `PASTE_…_HERE`, do get replaced). `local` entries belong to one machine (ssh
 key, WireGuard peer, Claude login, Strava's rotating token) and say how to
 recreate them; `ignore` silences scan noise. The GPG key that
@@ -170,6 +170,10 @@ helpers). Conventions and code style are documented in `AGENTS.md`.
   carries its own `setup.sh` to opt in. `install.sh` ends with `./optional.sh`, a
   menu listing them with an `[installed]` mark — pick by number or name, Enter
   skips (it can also run on its own, e.g. `./optional.sh fingerprint`).
+  `optional/calendar-sync/` syncs Google Calendar into khal (vdirsyncer +
+  systemd timer every 15 min); it needs your own Google OAuth client
+  (Desktop app, CalDAV API) in `~/.config/vdirsyncer/.client_id` /
+  `.client_secret`, then `vdirsyncer discover google_calendar` once.
   `optional/fingerprint/` sets up fingerprint unlock for swaylock (see
   `fingerprint-swaylock-setup.md`); fingers are enrolled by hand. `optional/samba/` adds CIFS mounts for
   the `192.168.1.11` NAS to `/etc/fstab` (only run it on machines that need
