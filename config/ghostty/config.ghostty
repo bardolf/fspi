@@ -20,6 +20,12 @@ copy-on-select = clipboard
 mouse-shift-capture = never
 mouse-hide-while-typing = true
 app-notifications = no-clipboard-copy
+# clipboard-write stays allowed: copies out of ssh sessions come through OSC 52.
+# The price: local Claude Code copies with wl-copy and again through OSC 52, sway
+# drops Ghostty's second write without telling it, and Ghostty keeps pasting its
+# own old copy while other apps' copies never arrive (anthropics/claude-code#111069,
+# stablyai/orca#23229). To unstick: Shift+select any text in Ghostty, copy
+# something in another app, paste again.
 
 
 cursor-style = block
