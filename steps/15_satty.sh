@@ -50,20 +50,26 @@ elif command -v pacman >/dev/null 2>&1; then
 fi
 log_info "All Satty dependencies installed successfully."
 
-# --- Clone and build ---
-if [ ! -d "$REPO_DIR" ]; then
-  log_info "Cloning Satty repository..."
-  git clone "$REPO_URL" "$REPO_DIR"
+# --- Clone, build and install (only when not installed yet) ---
+# The Makefile installs to ${PREFIX}/bin, and PREFIX is ~/.local below.
+SATTY_BIN="$HOME/.local/bin/satty"
+
+if [[ -x "$SATTY_BIN" ]]; then
+  log_debug "Satty already installed at $SATTY_BIN, skipping build"
 else
-  log_info "Satty repository already exists, skipping clone."
+  if [[ ! -d "$REPO_DIR" ]]; then
+    log_info "Cloning Satty repository..."
+    git clone "$REPO_URL" "$REPO_DIR"
+  else
+    log_info "Satty repository already exists, skipping clone."
+  fi
+
+  cd "$REPO_DIR"
+  log_info "Building Satty (release mode)..."
+  make build-release
+
+  log_info "Installing Satty to $HOME/.local..."
+  PREFIX="$HOME/.local" make install
+
+  log_info "Satty installed successfully!"
 fi
-
-cd "$REPO_DIR"
-log_info "Building Satty (release mode)..."
-make build-release
-
-# --- Install binary ---
-log_info "Installing Satty to /usr/local..."
-PREFIX="$HOME/.local" make install
-
-log_info "Satty installed successfully!"

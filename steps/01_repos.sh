@@ -3,6 +3,7 @@ set -euo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 source "$SCRIPT_DIR/lib/logging.sh"
+source "$SCRIPT_DIR/lib/utils.sh"
 
 log_info "Adding essential repositories (RPM Fusion, Flathub, Vivaldi, Google Chrome, git-secret, Terra)"
 
@@ -33,8 +34,18 @@ else
 fi
 
 # --- Vivaldi ---
+# The vivaldi-stable RPM drops its own /etc/yum.repos.d/vivaldi-fedora.repo
+# with the same [vivaldi] id; once that exists ours is a duplicate.
 VIVALDI_REPO="/etc/yum.repos.d/vivaldi.repo"
-if [[ ! -f "$VIVALDI_REPO" ]]; then
+VIVALDI_PKG_REPO="/etc/yum.repos.d/vivaldi-fedora.repo"
+if [[ -f "$VIVALDI_PKG_REPO" ]]; then
+  if [[ -f "$VIVALDI_REPO" ]]; then
+    log_info "Removing duplicate $VIVALDI_REPO ($VIVALDI_PKG_REPO from the vivaldi package defines the same [vivaldi] repo)"
+    run_sudo rm -f "$VIVALDI_REPO"
+  else
+    log_debug "Vivaldi repository provided by $VIVALDI_PKG_REPO"
+  fi
+elif [[ ! -f "$VIVALDI_REPO" ]]; then
   log_info "Adding Vivaldi repository"
   sudo tee "$VIVALDI_REPO" >/dev/null <<'EOF'
 [vivaldi]
@@ -69,11 +80,20 @@ else
 fi
 
 # --- git-secret ---
+# Stanza inline (as upstream's utils/rpm/git-secret.repo) instead of wget from
+# GitHub master: a failed or intercepted download used to leave a broken file
+# whose mere existence counted as done. A file without the baseurl is rewritten.
 GIT_SECRET_REPO="/etc/yum.repos.d/git-secret-rpm.repo"
-if [[ ! -f "$GIT_SECRET_REPO" ]]; then
+GIT_SECRET_BASEURL="https://gitsecret.jfrog.io/artifactory/git-secret-rpm"
+if ! grep -qx "baseurl=$GIT_SECRET_BASEURL" "$GIT_SECRET_REPO" 2>/dev/null; then
   log_info "Adding git-secret repository"
-  sudo wget https://raw.githubusercontent.com/sobolevn/git-secret/master/utils/rpm/git-secret.repo \
-    -O "$GIT_SECRET_REPO"
+  sudo tee "$GIT_SECRET_REPO" >/dev/null <<EOF
+[git-secret-rpm]
+name=git-secret-rpm
+baseurl=$GIT_SECRET_BASEURL
+enabled=1
+gpgcheck=0
+EOF
   sudo dnf makecache -y || sudo dnf5 makecache -y
 else
   log_debug "git-secret repository already present"

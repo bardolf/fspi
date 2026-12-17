@@ -13,7 +13,7 @@ if [[ ! -f "$CFG_FILE" ]]; then
     exit 0
 fi
 
-CURRENT_MODE=$(grep ^SELINUX= "$CFG_FILE" | cut -d= -f2)
+CURRENT_MODE=$(grep ^SELINUX= "$CFG_FILE" | cut -d= -f2 || true)
 
 if [[ "$CURRENT_MODE" == "disabled" ]]; then
     log_debug "SELinux already disabled in config."

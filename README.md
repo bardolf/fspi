@@ -4,9 +4,12 @@ Idempotent shell scripts that take a fresh Fedora Sway Spin install and bring
 it up to the daily-driver state I actually use: repos, packages, dotfiles,
 fonts, login-time tweaks, scripts, and a handful of optional add-ons.
 
-Pure Bash — no compiled languages, no package managers beyond `dnf`/`flatpak`,
-no build tools beyond shell. Every step is safe to re-run; check-then-act is
-the rule throughout (`lib/utils.sh`).
+The install pipeline itself (`install.sh`, `steps/`, `lib/`) is plain Bash with
+no package managers beyond `dnf`/`flatpak`. Some payload is Python (a few
+`scripts/` and optional helpers), and one optional component is Rust
+(`optional/matrix-cam-rs`, built with `cargo` by `optional/matrix-cam/setup.sh`).
+Every step is safe to re-run; check-then-act is the rule throughout
+(`lib/utils.sh`).
 
 ## Quick start
 
@@ -32,7 +35,7 @@ fspi/
 ├── lib/
 │   ├── logging.sh      log_info, log_warn, log_error, log_debug
 │   └── utils.sh        ensure_package, ensure_symlink, ensure_file_copy, …
-├── steps/              Numbered scripts (00–31) executed sequentially
+├── steps/              Numbered scripts (00–32) executed sequentially
 ├── config/             Dotfiles deployed to ~/.config/ by steps/20_config.sh
 ├── scripts/            User scripts deployed to ~/scripts/ by steps/30_scripts.sh
 ├── files/              Static files (desktop entries, icons, systemd units)
@@ -54,7 +57,8 @@ touches.
 
 ## What each step group does
 
-- **00–09** — sudoers, system upgrade, env vars, repos (RPM Fusion, Flathub,
+- **00–09** — sudoers, CETIN CA certs (before the upgrade, so dnf works behind
+  TLS-inspecting corporate networks), env vars, system upgrade, repos (RPM Fusion, Flathub,
   Vivaldi, Google Chrome, git-secret, Terra), package install, SELinux off, flatpaks,
   aliases, sysrq, swap off, earlyoom, sshd, firewall ports, timezone, VS Code,
   fonts.
@@ -68,9 +72,10 @@ touches.
   CETIN CA in mise JDKs (`scripts/jdk-cetin-certs.sh`; new JDKs get it from a
   mise `postinstall` hook in `config/mise/config.toml`, since Temurin ships its
   own `cacerts` and ignores the system trust store).
-- **20–29** — config files into `~/.config/`, nvim settings, color schemes,
-  desktop icons, zsh.
-- **30+** — user scripts into `~/scripts/`.
+- **20–29** — config files into `~/.config/` (nvim options included), color
+  schemes, desktop icons, zsh.
+- **30+** — user scripts into `~/scripts/`, the audio card profile guard and
+  the Teams presence watcher (systemd user units).
 
 ## Drift check
 
@@ -184,8 +189,8 @@ helpers). Conventions and code style are documented in `AGENTS.md`.
   `optional/gaming/` installs Steam, gamemode, mangohud and vulkan-tools — only
   worth it on the Radeon desktop, since Steam drags in ~190 packages including
   the whole i686 stack. It also excludes `falcond` from Terra: Terra's Steam
-  recommends it and it conflicts with `gamemode`, which otherwise breaks
-  `steps/02_packages.sh`.
+  recommends it and it conflicts with `gamemode`, which otherwise breaks the
+  gamemode install in that same `optional/gaming/setup.sh`.
   `optional/zaloha-genealogie/` backs up the genealogy trees, books and the
   Gramps Web dump to the NAS (`server:/media/disk3/zaloha-genealogie`) every
   3 days via a systemd user timer — only on the machine where
@@ -199,7 +204,8 @@ helpers). Conventions and code style are documented in `AGENTS.md`.
   traps (btrfs NOCOW, `.vmem` without swap, host RAM): `vmware-win11-setup.md`.
   `optional/matrix-cam/` adds a "Matrix Cam" virtual
   camera: v4l2loopback (akmod) fed by a filter in Rust (`optional/matrix-cam-rs`,
-  one binary) that mirrors the real webcam, blurs the background (MediaPipe selfie
+  one binary) that takes the real webcam (mirroring is off by default: opt in
+  with `--mirror`, or 🪞 37 in the menu), blurs the background (MediaPipe selfie
   segmentation via onnxruntime) and overlays occasional Matrix digital rain.
   Start/stop is a deliberate `matrix-cam on|off` (apps must then pick "Matrix Cam"; the filter takes the
   real camera and the CPU only while one of them shows it). The effects (rain

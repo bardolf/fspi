@@ -29,7 +29,8 @@ _log() {
   local timestamp
   timestamp="$(date '+%Y-%m-%d %H:%M:%S')"
 
-  echo -e "${color}[${level}]${COLOR_RESET} ${msg}"
+  # %b jen pro barvy, zpráva se tiskne doslova (backslashe v ní zůstanou)
+  printf '%b[%s]%b %s\n' "$color" "$level" "$COLOR_RESET" "$msg"
   echo "[$timestamp] [$level] $msg" >>"$LOG_FILE"
 }
 

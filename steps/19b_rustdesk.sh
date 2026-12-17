@@ -51,6 +51,11 @@ asset_url=$(jq -r '.assets[] | select(.name | test("^rustdesk-.+-0\\.x86_64\\.rp
 latest_ver=$(jq -r '.tag_name' "$tmp/release.json")
 
 if [[ -z "$asset_name" || -z "$asset_url" ]]; then
+  # Release bez očekávaného RPM nesmí shodit install.sh, když RustDesk už je.
+  if [[ -n "$installed_ver" ]]; then
+    log_warn "No rustdesk-*-0.x86_64.rpm asset found in the latest release; keeping RustDesk $installed_ver"
+    exit 0
+  fi
   log_error "No rustdesk-*-0.x86_64.rpm asset found in the latest release"
   exit 1
 fi

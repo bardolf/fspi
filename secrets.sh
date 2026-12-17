@@ -55,7 +55,7 @@ local_exists() {
 }
 
 # Šablony, které nasazují samy stepy, nejsou tajemství, jen místo pro něj:
-# step 25 seeduje PASTE_…_HERE, optional/samba a printer-cetin *.cred s prázdným
+# optional/calendar-sync seeduje PASTE_…_HERE, optional/samba a printer-cetin *.cred s prázdným
 # password=. Takový soubor se počítá jako chybějící a pull ho smí nahradit.
 is_placeholder() {
   local f="$1" s=()
@@ -117,9 +117,28 @@ cmd_status() {
 # pull
 # =========================================================
 
+# Jedno SSH spojení na celý pull: každá položka by jinak otevřela nové (ssh,
+# tar, rsync, gpg — přes 40 spojení), a domácí router přes veřejný forward
+# banuje IP po >4 nových SSH spojeních za minutu. Volby jsou tu explicitně,
+# ne až v nasazeném ~/.ssh/config, který na čerstvém stroji ještě nemusí být.
+SSH_CTL_DIR="${XDG_RUNTIME_DIR:-$HOME/.ssh}"
+SSH_OPTS=(
+  -o BatchMode=yes
+  -o ConnectTimeout=10
+  -o ControlMaster=auto
+  -o "ControlPath=$SSH_CTL_DIR/fspi-secrets-%C"
+  -o ControlPersist=60
+)
+# rsync -e bere jeden řetězec
+RSYNC_RSH="ssh$(printf ' %q' "${SSH_OPTS[@]}")"
+
+ssh_close_master() {
+  ssh "${SSH_OPTS[@]}" -O exit "$1" &>/dev/null || true
+}
+
 pull_gnupg() {
   local host="$1" remote_fprs local_fprs fpr need=0
-  remote_fprs=$(ssh -o BatchMode=yes "$host" 'gpg --list-secret-keys --with-colons 2>/dev/null' | awk -F: '$1=="fpr"{print $10}')
+  remote_fprs=$(ssh "${SSH_OPTS[@]}" "$host" 'gpg --list-secret-keys --with-colons 2>/dev/null' | awk -F: '$1=="fpr"{print $10}')
   if [[ -z "$remote_fprs" ]]; then
     log_debug "~/.gnupg: no secret keys on $host"
     return
@@ -138,9 +157,9 @@ pull_gnupg() {
   log_info "Importing GPG secret keys from $host"
   mkdir -p "$HOME/.gnupg/private-keys-v1.d"
   chmod 700 "$HOME/.gnupg" "$HOME/.gnupg/private-keys-v1.d"
-  rsync -a --ignore-existing "$host:.gnupg/private-keys-v1.d/" "$HOME/.gnupg/private-keys-v1.d/"
-  ssh -o BatchMode=yes "$host" 'gpg --export --armor' | gpg --batch --quiet --import
-  ssh -o BatchMode=yes "$host" 'gpg --export-ownertrust' | gpg --batch --quiet --import-ownertrust
+  rsync -a --ignore-existing -e "$RSYNC_RSH" "$host:.gnupg/private-keys-v1.d/" "$HOME/.gnupg/private-keys-v1.d/"
+  ssh "${SSH_OPTS[@]}" "$host" 'gpg --export --armor' | gpg --batch --quiet --import
+  ssh "${SSH_OPTS[@]}" "$host" 'gpg --export-ownertrust' | gpg --batch --quiet --import-ownertrust
   ((copied++)) || true
 }
 
@@ -150,13 +169,17 @@ cmd_pull() {
     usage
     exit 1
   fi
-  ssh -o BatchMode=yes -o ConnectTimeout=10 "$host" true || {
+  # Tohle spojení se stane masterem, další volání už jdou přes jeho socket.
+  [[ -d "$SSH_CTL_DIR" ]] || mkdir -m 700 "$SSH_CTL_DIR"
+  ssh "${SSH_OPTS[@]}" "$host" true || {
     log_error "Cannot ssh to $host without a password (BatchMode)"
     exit 1
   }
+  # shellcheck disable=SC2064 # host se má rozvinout teď
+  trap "ssh_close_master $(printf '%q' "$host")" EXIT
 
-  local mode path desc rel root rcd rsudo lsudo proj remote_sums local_sums missing changed f kept
-  copied=0 differ=0 absent=0 ok=0
+  local mode path desc rel root rcd rsudo lsudo proj remote_sums local_sums missing changed f kept rc
+  copied=0 differ=0 absent=0 ok=0 failed=0
   while IFS=$'\t' read -r -u 3 mode path desc; do
     [[ "$mode" == copy ]] || continue
     if [[ "$path" == "~/.gnupg" ]]; then
@@ -184,7 +207,15 @@ cmd_pull() {
 
     # -L / tar -h: položka smí být symlink (~/work/cetin/vpn → aktuální YYYY_MM_vpn),
     # přenese se obsah cíle, takže cesta v listu přežije výměnu certifikátu.
-    remote_sums=$(ssh -o BatchMode=yes "$host" "cd $rcd && $rsudo find -L '$rel' -type f -exec sha256sum {} + 2>/dev/null" || true)
+    # Exit 255 = ssh samo selhalo (spojení), ne že soubor na hostu chybí.
+    rc=0
+    # shellcheck disable=SC2029 # rcd/rsudo/rel se mají rozvinout tady, ne na hostu
+    remote_sums=$(ssh "${SSH_OPTS[@]}" "$host" "cd $rcd && $rsudo find -L '$rel' -type f -exec sha256sum {} + 2>/dev/null") || rc=$?
+    if ((rc == 255)); then
+      ((failed++)) || true
+      log_warn "[SSH ERR] $path (connection to $host failed, skipped)"
+      continue
+    fi
     if [[ -z "$remote_sums" ]]; then
       ((absent++)) || true
       log_debug "[ABSENT]  $path (not on $host)"
@@ -214,7 +245,8 @@ cmd_pull() {
 
     if [[ -n "$missing" ]]; then
       # --skip-old-files: existující soubory zůstanou (archiv nese jen cestu z listu, ne rodiče)
-      ssh -o BatchMode=yes "$host" "cd $rcd && $rsudo tar -chf - '$rel'" |
+      # shellcheck disable=SC2029 # rcd/rsudo/rel se mají rozvinout tady, ne na hostu
+      ssh "${SSH_OPTS[@]}" "$host" "cd $rcd && $rsudo tar -chf - '$rel'" |
         (cd "$root" && "${lsudo[@]}" tar -xpf - --skip-old-files)
       ((copied++)) || true
       log_info "Copied $path ($(wc -l <<<"$missing") file(s))"
@@ -232,6 +264,10 @@ cmd_pull() {
 
   echo ""
   echo "  $copied copied, $differ differ (kept local), $ok already identical, $absent not on $host"
+  if ((failed > 0)); then
+    log_warn "$failed entries skipped because ssh to $host failed — re-run pull"
+    return 1
+  fi
 }
 
 # =========================================================

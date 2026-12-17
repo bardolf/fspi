@@ -25,25 +25,30 @@ mkdir -p "$ICONS_TARGET"
 # -------------------------
 # Copy .desktop files
 # -------------------------
-log_info "Copying .desktop files to $DESKTOP_TARGET"
-find "$DESKTOP_SRC" -type f -name "*.desktop" -print0 | while IFS= read -r -d '' file; do
-  log_info "→ Installing $(basename "$file")"
-  cp -f "$file" "$DESKTOP_TARGET/"
-done
+# ensure_file_copy copies (and logs) only files that differ.
+# Process substitution, not a pipe, so desktop_changed survives the loop.
+desktop_changed=false
+while IFS= read -r -d '' file; do
+  dest="$DESKTOP_TARGET/$(basename "$file")"
+  if ! cmp -s "$file" "$dest"; then
+    desktop_changed=true
+  fi
+  ensure_file_copy "$file" "$dest"
+done < <(find "$DESKTOP_SRC" -type f -name "*.desktop" -print0)
 
 # -------------------------
 # Copy icon files
 # -------------------------
-log_info "Copying icon files to $ICONS_TARGET"
-find "$ICONS_SRC" -type f \( -name "*.png" -o -name "*.svg" -o -name "*.xpm" \) -print0 | while IFS= read -r -d '' file; do
-  log_info "→ Installing $(basename "$file")"
-  cp -f "$file" "$ICONS_TARGET/"
-done
+while IFS= read -r -d '' file; do
+  ensure_file_copy "$file" "$ICONS_TARGET/$(basename "$file")"
+done < <(find "$ICONS_SRC" -type f \( -name "*.png" -o -name "*.svg" -o -name "*.xpm" \) -print0)
 
 # -------------------------
 # Update desktop database
 # -------------------------
-if command -v update-desktop-database >/dev/null 2>&1; then
+if ! $desktop_changed; then
+  log_debug "No .desktop file changed, skipping desktop database update"
+elif command -v update-desktop-database >/dev/null 2>&1; then
   log_info "Updating desktop database..."
   update-desktop-database "$HOME/.local/share/applications" || true
 else

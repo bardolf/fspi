@@ -60,4 +60,4 @@ log_info "Step complete"
 
 - All steps must be idempotent (safe to run multiple times)
 - Use `log_debug` for verbose output (shown when DEBUG=1)
-- Config files in `config/X/` are typically symlinked to `~/.config/X/`
+- Config files in `config/X/` are copied (not symlinked) to `~/.config/X/` by `steps/20_config.sh`; changed targets get a timestamped backup first

@@ -37,10 +37,8 @@ done
 # -------------------------
 
 if [[ -t 1 ]]; then
-  COLOR_OK="\033[1;32m"
   COLOR_HEADER="\033[1;35m"
 else
-  COLOR_OK=""
   COLOR_HEADER=""
 fi
 
@@ -51,6 +49,7 @@ fi
 total=0
 diff_count=0
 missing_count=0
+nosource_count=0
 
 # -------------------------
 # Core functions
@@ -64,12 +63,17 @@ print_section() {
 
 # Print the ready-to-paste command that syncs system_file from repo_file, right
 # under the drift line. Pure cp, mirroring how the install steps deploy it
-# (sudo install for the CA anchors, sudo cp for anything else outside $HOME).
+# (sudo install for the CA anchors, system units and /usr/local/bin, sudo cp
+# for anything else outside $HOME).
 print_fix() {
   local repo_file="$1" system_file="$2"
 
   if [[ "$system_file" == /etc/pki/ca-trust/source/anchors/* ]]; then
     echo "            sudo install -m 0644 \"$repo_file\" \"$system_file\" && sudo update-ca-trust"
+  elif [[ "$system_file" == /etc/systemd/system/* ]]; then
+    echo "            sudo install -m 0644 \"$repo_file\" \"$system_file\" && sudo systemctl daemon-reload"
+  elif [[ "$system_file" == /usr/local/bin/* ]]; then
+    echo "            sudo install -m 0755 \"$repo_file\" \"$system_file\""
   elif [[ "$system_file" == "$HOME"/* ]]; then
     echo "            cp -f \"$repo_file\" \"$system_file\""
   else
@@ -82,7 +86,11 @@ check_file() {
   local system_file="$2"
   local optional="${3:-false}"
 
+  # A listed source that is gone from the repo is a stale list entry (renamed
+  # or deleted file), not something to skip quietly.
   if [[ ! -f "$repo_file" ]]; then
+    ((nosource_count++)) || true
+    log_warn "[NO SRC]  $repo_file is listed but missing in the repo (target $system_file)"
     return
   fi
 
@@ -232,7 +240,7 @@ check_file "$SCRIPT_DIR/files/systemd/teams-presence-watcher.service" \
   "$HOME/.config/systemd/user/teams-presence-watcher.service"
 
 # =========================================================
-# Section 7: CETIN CA certs (mirrors steps/00d_cetin_certs.sh)
+# Section 7: CETIN CA certs (mirrors steps/00b_cetin_certs.sh)
 # =========================================================
 
 print_section "CETIN CA certificates"
@@ -444,15 +452,90 @@ for ((i = 0; i < ${#CALENDAR_PAIRS[@]}; i += 2)); do
 done
 
 # =========================================================
+# Section 16: Optional - OneDrive backup (mirrors optional/onedrive/setup.sh)
+# rclone.conf (OAuth token) is a secret, not checked. Units missing on disk are
+# skipped silently unless the timer is enabled (the setup's "installed" test).
+# =========================================================
+
+print_section "Optional: OneDrive backup (rclone + systemd)"
+
+onedrive_opt=true
+if systemctl --user is-enabled --quiet rclone-onedrive-backup.timer 2>/dev/null; then
+  onedrive_opt=false
+fi
+
+ONEDRIVE_PAIRS=(
+  "optional/onedrive/files/systemd/rclone-onedrive-backup.service" "$HOME/.config/systemd/user/rclone-onedrive-backup.service"
+  "optional/onedrive/files/systemd/rclone-onedrive-backup.timer"   "$HOME/.config/systemd/user/rclone-onedrive-backup.timer"
+)
+
+for ((i = 0; i < ${#ONEDRIVE_PAIRS[@]}; i += 2)); do
+  check_file "$SCRIPT_DIR/${ONEDRIVE_PAIRS[i]}" "${ONEDRIVE_PAIRS[i + 1]}" "$onedrive_opt"
+done
+
+# =========================================================
+# Section 17: Optional - Strava cleanup (mirrors optional/strava/setup.sh)
+# The script runs straight from the repo and credentials.json is a secret, so
+# only the units are copies. Skipped silently unless the timer is enabled.
+# =========================================================
+
+print_section "Optional: Strava cleanup (systemd)"
+
+strava_opt=true
+if systemctl --user is-enabled --quiet strava-cleanup.timer 2>/dev/null; then
+  strava_opt=false
+fi
+
+STRAVA_PAIRS=(
+  "optional/strava/files/systemd/strava-cleanup.service" "$HOME/.config/systemd/user/strava-cleanup.service"
+  "optional/strava/files/systemd/strava-cleanup.timer"   "$HOME/.config/systemd/user/strava-cleanup.timer"
+)
+
+for ((i = 0; i < ${#STRAVA_PAIRS[@]}; i += 2)); do
+  check_file "$SCRIPT_DIR/${STRAVA_PAIRS[i]}" "${STRAVA_PAIRS[i + 1]}" "$strava_opt"
+done
+
+# =========================================================
+# Section 18: Optional - Chess relay (mirrors optional/chess-relay/setup.sh)
+# Relay scripts in /usr/local/bin and system units in /etc/systemd/system
+# (both world-readable, no sudo needed). The firewall rich rules and the Lc0
+# build/network are not files from the repo. Skipped silently unless
+# stockfish.socket is enabled.
+# =========================================================
+
+print_section "Optional: Chess relay (Stockfish + Lc0 over TCP)"
+
+chess_opt=true
+if systemctl is-enabled --quiet stockfish.socket 2>/dev/null; then
+  chess_opt=false
+fi
+
+CHESS_PAIRS=(
+  "optional/chess-relay/files/stockfish-relay"    "/usr/local/bin/stockfish-relay"
+  "optional/chess-relay/files/lc0-relay"          "/usr/local/bin/lc0-relay"
+  "optional/chess-relay/files/stockfish.socket"   "/etc/systemd/system/stockfish.socket"
+  "optional/chess-relay/files/stockfish@.service" "/etc/systemd/system/stockfish@.service"
+  "optional/chess-relay/files/lc0.socket"         "/etc/systemd/system/lc0.socket"
+  "optional/chess-relay/files/lc0@.service"       "/etc/systemd/system/lc0@.service"
+)
+
+for ((i = 0; i < ${#CHESS_PAIRS[@]}; i += 2)); do
+  check_file "$SCRIPT_DIR/${CHESS_PAIRS[i]}" "${CHESS_PAIRS[i + 1]}" "$chess_opt"
+done
+
+# =========================================================
 # Summary
 # =========================================================
 
 echo ""
 echo "═══════════════════════════════════════════"
 printf "  Summary: %d checked, %d differ, %d missing\n" "$total" "$diff_count" "$missing_count"
+if ((nosource_count > 0)); then
+  printf "  %d listed source file(s) missing in the repo (see WARN above)\n" "$nosource_count"
+fi
 echo "═══════════════════════════════════════════"
 
-if ((diff_count + missing_count > 0)); then
+if ((diff_count + missing_count + nosource_count > 0)); then
   exit 1
 else
   log_info "All deployed files match the repo."

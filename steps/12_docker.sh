@@ -29,8 +29,12 @@ for pkg in "${PACKAGES[@]}"; do
 done
 
 # --- Enable and start Docker service ---
-log_info "Enabling and starting Docker service"
-sudo systemctl enable docker --now
+if systemctl is-enabled --quiet docker 2>/dev/null && systemctl is-active --quiet docker; then
+  log_debug "Docker service already enabled and running"
+else
+  log_info "Enabling and starting Docker service"
+  sudo systemctl enable docker --now
+fi
 
 # --- Add current user to docker group ---
 CURRENT_USER=$(whoami)

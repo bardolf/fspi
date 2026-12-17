@@ -16,8 +16,7 @@ if ! sudo pip show vpn-slice &>/dev/null; then
   log_info "Installing vpn-slice system-wide using pip"
   sudo pip install --break-system-packages vpn-slice
 else
-  log_info "vpn-slice is already installed system-wide, upgrading..."
-  sudo pip install --break-system-packages --upgrade vpn-slice
+  log_debug "vpn-slice is already installed system-wide, skipping"
 fi
 
 # Verify installation

@@ -23,7 +23,15 @@ if check_command herdr; then
   log_debug "herdr already installed ($(herdr --version)), skipping"
 else
   log_info "Installing herdr from herdr.dev (no Fedora package available)"
-  curl -fsSL https://herdr.dev/install.sh | sh || {
+  # Download to a file first, not `curl | sh`: an interrupted download must
+  # not run half a script.
+  herdr_tmp="$(mktemp -d)"
+  trap 'rm -rf "$herdr_tmp"' EXIT
+  if ! curl -fsSL https://herdr.dev/install.sh -o "$herdr_tmp/install.sh"; then
+    log_error "Failed to download the herdr install script"
+    exit 1
+  fi
+  sh "$herdr_tmp/install.sh" || {
     log_error "herdr install script failed"
     exit 1
   }

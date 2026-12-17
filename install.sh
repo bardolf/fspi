@@ -5,6 +5,12 @@ SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 source "$SCRIPT_DIR/lib/logging.sh"
 source "$SCRIPT_DIR/lib/utils.sh"
 
+# Jako root by se všechno nasadilo do /root; sudo si stepy volají samy.
+if [[ $EUID -eq 0 ]]; then
+    log_error "Do not run install.sh as root (or via sudo): it would deploy everything into /root. Run it as your normal user; steps call sudo themselves."
+    exit 1
+fi
+
 log_info "Starting Fedora Sway setup"
 
 for step in "$SCRIPT_DIR"/steps/*.sh; do
@@ -19,7 +25,7 @@ log_info "Setup complete!"
 "$SCRIPT_DIR/optional.sh" || log_warn "Some optional components failed (see above)"
 
 # Upozornění na reboot až úplně na konci — varování ze stepů (03 SELinux,
-# 00b nové jádro) jinak zapadnou stovky řádků vysoko ve scrollbacku.
+# 00d nové jádro) jinak zapadnou stovky řádků vysoko ve scrollbacku.
 # Odvozuje se ze stavu systému, ne z markeru, takže sedí i při re-runu.
 reboot_reasons=()
 

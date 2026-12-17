@@ -14,7 +14,9 @@ ensure_sudo_nopasswd() {
     local entry="${user} ALL=(ALL) NOPASSWD: ALL"
 
     # Zkontroluj, jestli už soubor existuje a obsahuje správný záznam
-    if [[ -f "$file" ]] && sudo grep -Fxq "$entry" "$file"; then
+    # (/etc/sudoers.d je 0750 root, takže test -f jako uživatel vždy selže;
+    # grep přes sudo pokryje i chybějící soubor)
+    if sudo grep -Fxq "$entry" "$file" 2>/dev/null; then
         log_debug "Sudoers entry for $user already exists."
         return
     fi
@@ -71,7 +73,8 @@ ensure_repo() {
     local url="$2"
     if ! dnf repolist --enabled | grep -q "$name"; then
         log_info "Adding repository: $name"
-        run_sudo dnf config-manager --add-repo "$url"
+        # dnf5 syntaxe (dnf4 měl config-manager --add-repo URL)
+        run_sudo dnf config-manager addrepo --from-repofile="$url"
     else
         log_debug "Repository already present: $name"
     fi
@@ -86,7 +89,9 @@ ensure_symlink() {
     else
         log_info "Creating symlink: $dest -> $target"
         mkdir -p "$(dirname "$dest")"
-        ln -sf "$target" "$dest"
+        # -n: existující symlink na adresář se nahradí, místo aby se nový
+        # link vytvořil uvnitř starého adresáře
+        ln -sfn "$target" "$dest"
     fi
 }
 
@@ -116,7 +121,8 @@ ensure_user_in_group() {
 ensure_sudoers_entry() {
     local user="$1" entry="$2"
     local file="/etc/sudoers.d/$user"
-    if [[ ! -f "$file" ]] || ! grep -Fxq "$entry" "$file"; then
+    # soubor je 0440 v root-only adresáři, číst jde jen přes sudo
+    if ! run_sudo grep -Fxq "$entry" "$file" 2>/dev/null; then
         log_info "Adding sudoers entry for $user"
         echo "$entry" | run_sudo tee -a "$file" >/dev/null
         run_sudo chmod 440 "$file"

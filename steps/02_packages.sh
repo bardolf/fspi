@@ -36,6 +36,8 @@ PACKAGES=(
   yq
   wl-clipboard
   wtype
+  # MPRIS ovládání přehrávačů — scripts/current_player_metadata.sh ($mod+slash).
+  playerctl
   clipman
   qalculate-qt
   libnotify

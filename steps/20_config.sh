@@ -32,7 +32,7 @@ config_step_copy() {
 
   # Target exists → compare content
   if cmp -s "$origin" "$target"; then
-    log_info "Target $target is up to date, skipping."
+    log_debug "Target $target is up to date, skipping."
     return
   fi
 

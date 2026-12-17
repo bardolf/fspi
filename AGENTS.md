@@ -3,21 +3,28 @@
 ## Project Overview
 
 **fspi** (Fedora Sway Post-Install) is an idempotent shell script framework for
-provisioning a Fedora Sway desktop environment. Pure Bash — no compiled languages,
-no package managers, no build tools beyond shell.
+provisioning a Fedora Sway desktop environment. The core install (`install.sh`,
+`steps/`, `lib/`) is plain Bash. Some payload is Python (a few `scripts/` and
+optional helpers), and one optional component is Rust (`optional/matrix-cam-rs`,
+built with `cargo` by `optional/matrix-cam/setup.sh`).
 
 ## Repository Structure
 
 ```
 fspi/
-├── install.sh          # Entry point — runs all steps in order
+├── install.sh          # Entry point — runs all steps in order, then optional.sh
+├── optional.sh         # Menu of optional/*/setup.sh (reads their "# optional:" / "# installed:" headers)
+├── diff-check.sh       # Drift check: deployed files vs. the repo (mirrors steps 20/23/30 and optional/)
+├── secrets.list        # Inventory of secrets kept outside the repo (paths only)
+├── secrets.sh          # status / pull <host> / scan over secrets.list
 ├── lib/
 │   ├── logging.sh      # log_info, log_warn, log_error, log_debug
 │   └── utils.sh        # Idempotent helpers (ensure_package, ensure_symlink, etc.)
-├── steps/              # Numbered scripts (00-30) executed sequentially
+├── steps/              # Numbered scripts (00-32) executed sequentially
+├── optional/           # Opt-in components, each with its own setup.sh (not run by install.sh)
 ├── config/             # Dotfiles deployed to ~/.config/
 ├── scripts/            # User scripts deployed to ~/scripts/
-└── files/              # Static files (desktop entries, icons)
+└── files/              # Static files (desktop entries, icons, systemd units, certs)
 ```
 
 ## Running
@@ -43,7 +50,7 @@ No linting tools are configured. If you want to check shell scripts, use
 `shellcheck` manually:
 
 ```bash
-shellcheck steps/*.sh lib/*.sh install.sh
+shellcheck steps/*.sh lib/*.sh install.sh optional.sh diff-check.sh secrets.sh
 ```
 
 ## Code Style Guidelines

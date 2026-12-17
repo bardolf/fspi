@@ -8,7 +8,8 @@ source "$SCRIPT_DIR/lib/utils.sh"
 log_info "Step 16: Installing Yazi terminal file manager via COPR"
 
 # --- Ensure COPR repository is enabled ---
-if ! dnf repolist --enabled | grep -q lihaohong-yazi; then
+# Repo id is copr:copr.fedorainfracloud.org:lihaohong:yazi
+if ! dnf repolist --enabled | grep -q 'lihaohong:yazi'; then
   log_info "Enabling Yazi COPR repository (lihaohong/yazi)"
   sudo dnf -y copr enable lihaohong/yazi
 else

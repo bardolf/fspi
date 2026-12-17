@@ -18,7 +18,7 @@ bash steps/02_packages.sh   # run a single step in isolation; safe to repeat
 ./diff-check.sh -d      # also print unified diffs for changed files
 DEBUG=1 ./diff-check.sh # also list files that already match
 
-shellcheck steps/*.sh lib/*.sh install.sh diff-check.sh   # no CI runs this; do it manually
+shellcheck steps/*.sh lib/*.sh install.sh diff-check.sh optional.sh secrets.sh   # no CI runs this; do it manually
 ```
 
 There are no tests, no linters, and no CI. Validation is "run it on a Fedora
@@ -51,7 +51,8 @@ Three layers stacked top-down:
    reinvent the check-then-act pattern.
 2. **`steps/`** — orchestration. The two-digit prefix is the architecture, not
    just sorting:
-   - `00–09` base system (sudoers, upgrade, env, repos, packages, SELinux,
+   - `00–09` base system (sudoers, CETIN CA certs — before the upgrade so dnf
+     works behind TLS inspection —, env, upgrade, repos, packages, SELinux,
      flatpaks, aliases, sysrq, swap, earlyoom, timezone, VS Code, fonts)
    - `10–19` tools fetched/built out of band (LazyVim, gsettings, Docker,
      vpn-slice, wayfreeze, Satty, yazi)

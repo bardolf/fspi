@@ -7,7 +7,7 @@ source "$SCRIPT_DIR/lib/utils.sh"
 
 log_info "Step 19d: CETIN CA certificates in mise JDKs"
 
-# JDK z mise (Temurin) mají vlastní cacerts a systémovým kotvám ze stepu 00d
+# JDK z mise (Temurin) mají vlastní cacerts a systémovým kotvám ze stepu 00b
 # nevěří. Nová JDK ošetří mise hook postinstall (config/mise/config.toml,
 # nasazuje step 20); tenhle step dorovná ta, co už na stroji jsou — třeba
 # nainstalovaná dřív, než hook existoval. Skript je idempotentní (otisk SHA-256).

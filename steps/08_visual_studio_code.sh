@@ -8,7 +8,10 @@ log_info "Installing Visual Studio Code"
 
 # --- Import Microsoft GPG key if missing ---
 KEY_URL="https://packages.microsoft.com/keys/microsoft.asc"
-if rpm -q gpg-pubkey --qf '%{name}-%{version}-%{release}\n' | grep -q "microsoft"; then
+# The key's owner is only in %{summary}; name-version-release is
+# "gpg-pubkey-<hex>-<hex>" and never matched. A herestring instead of a pipe:
+# grep -q quitting early must not SIGPIPE rpm under pipefail.
+if grep -qi "microsoft" <<<"$(rpm -q gpg-pubkey --qf '%{summary}\n' 2>/dev/null)"; then
     log_debug "Microsoft GPG key already imported"
 else
     log_info "Importing Microsoft GPG key"

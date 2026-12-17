@@ -31,7 +31,10 @@ ensure_package java-25-openjdk-devel
 ensure_package unzip
 ensure_package jq
 
-tmp="$(mktemp -d)"
+# Work dir under ~/.cache, not /tmp: /tmp is tmpfs (RAM) and swap is off
+# (step 06), while the zip is ~400 MB and unpacks to about twice that.
+mkdir -p "$HOME/.cache"
+tmp="$(mktemp -d "$HOME/.cache/ghidra-install.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
 
 # --- Resolve the latest release ---
@@ -48,6 +51,12 @@ asset_name=$(jq -r '.assets[] | select(.name | test("^ghidra_.+_PUBLIC_.+\\.zip$
 asset_url=$(jq -r '.assets[] | select(.name | test("^ghidra_.+_PUBLIC_.+\\.zip$")) | .browser_download_url' "$tmp/release.json" | head -1)
 
 if [[ -z "$asset_name" || -z "$asset_url" ]]; then
+  # Upstream release without the usual zip must not abort install.sh on a
+  # machine that already has a working Ghidra.
+  if [[ -x "$GHIDRA_LINK/ghidraRun" ]]; then
+    log_warn "No ghidra_*_PUBLIC_*.zip asset found in the latest release; keeping the installed Ghidra"
+    exit 0
+  fi
   log_error "No ghidra_*_PUBLIC_*.zip asset found in the latest release"
   exit 1
 fi
@@ -77,7 +86,7 @@ else
 fi
 
 # --- Point ~/opt/ghidra at it ---
-# ensure_symlink would `ln -sf` *into* a real directory, so refuse that case
+# ensure_symlink would `ln -sfn` *into* a real directory, so refuse that case
 # rather than nesting the symlink inside a half-finished install.
 if [[ -e "$GHIDRA_LINK" && ! -L "$GHIDRA_LINK" ]]; then
   log_error "$GHIDRA_LINK exists as a real directory; move it aside and re-run"
