@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, bail};
 use ort::environment::Environment;
 use ort::session::Session;
 use ort::value::TensorRef;
@@ -33,7 +33,12 @@ impl FaceDetector {
       .map_err(oe)?
       .commit_from_file(model)
       .map_err(oe)?;
-    let input = sess.inputs()[0].name().to_string();
+    // another model (--face-model) must give an error, not a panic: the caller then
+    // runs without face detection
+    let input = sess.inputs().first().ok_or_else(|| anyhow!("face model has no inputs"))?.name().to_string();
+    if sess.outputs().len() < 2 {
+      bail!("face model has {} outputs, not the 2 of UltraFace (scores, boxes)", sess.outputs().len());
+    }
     Ok(FaceDetector { sess, input, x: vec![0.0; 3 * 240 * 320] })
   }
 
@@ -48,9 +53,17 @@ impl FaceDetector {
     }
     let t = TensorRef::from_array_view(([1usize, 3, 240, 320], &self.x[..])).map_err(oe)?;
     let out = self.sess.run(ort::inputs![self.input.as_str() => t]).map_err(oe)?;
+    if out.len() < 2 {
+      bail!("face model gave {} outputs, not 2 (scores, boxes)", out.len());
+    }
     let (_, scores) = out[0].try_extract_tensor::<f32>().map_err(oe)?;
     let (_, boxes) = out[1].try_extract_tensor::<f32>().map_err(oe)?;
     let n = scores.len() / 2;
+    // UltraFace: n x 2 scores (background, face) and n x 4 boxes; anything else would
+    // index out of bounds below
+    if scores.len() != 2 * n || boxes.len() != 4 * n {
+      bail!("face model outputs {} scores and {} box values, not n x 2 and n x 4", scores.len(), boxes.len());
+    }
     let p = |i: usize| scores[2 * i + 1];
     let b = |i: usize| [boxes[4 * i], boxes[4 * i + 1], boxes[4 * i + 2], boxes[4 * i + 3]];
     let best = (0..n).max_by(|&i, &j| p(i).total_cmp(&p(j))).ok_or_else(|| anyhow!("no face boxes"))?;

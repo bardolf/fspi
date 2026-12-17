@@ -4,6 +4,10 @@ Description=Stockfish UCI socket (chess relay z NASu)
 [Socket]
 ListenStream=3456
 Accept=yes
+# Strop souběžných instancí jako u lc0.socket. Každá instance si bere 22 vláken
+# a 8 GB hash, takže mrtvé spoje (klient zmizel, nc na NASu žije dál) nesmí
+# přibývat bez omezení. Rezerva je stejná: jeden mrtvý spoj nezablokuje provoz.
+MaxConnections=6
 
 [Install]
 WantedBy=sockets.target

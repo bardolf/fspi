@@ -67,11 +67,20 @@ else
 fi
 
 # Strip any existing managed block; $() drops trailing blank lines for us.
+# A BEGIN without its END (or the other way round) means a hand-edited or
+# truncated block: awk would otherwise drop everything after BEGIN, so refuse.
+awk_rc=0
 base=$(awk -v b="$MARKER_BEGIN" -v e="$MARKER_END" '
-  $0==b {skip=1; next}
-  $0==e {skip=0; next}
+  $0==b { if (skip) bad=1; skip=1; next }
+  $0==e { if (!skip) bad=1; skip=0; next }
   !skip {print}
-' "$FSTAB")
+  END { if (skip || bad) exit 3 }
+' "$FSTAB") || awk_rc=$?
+if [[ $awk_rc -ne 0 ]]; then
+  log_error "$FSTAB has unbalanced fspi CIFS markers (BEGIN without END, or vice versa)."
+  log_error "  Fix the block between '$MARKER_BEGIN' and '$MARKER_END' by hand, then re-run."
+  exit 1
+fi
 block=$(cat "$BLOCK_SRC")
 desired=$(printf '%s\n\n%s\n%s\n%s\n' "$base" "$MARKER_BEGIN" "$block" "$MARKER_END")
 
@@ -79,9 +88,26 @@ if [[ "$desired" == "$(cat "$FSTAB")" ]]; then
   log_debug "fstab CIFS block already up-to-date"
 else
   log_info "Writing managed CIFS block into $FSTAB"
-  printf '%s\n' "$desired" | run_sudo tee "$FSTAB" >/dev/null
-  run_sudo chmod 644 "$FSTAB"
-  run_sudo chown root:root "$FSTAB"
+  # Write a temp file next to fstab (same filesystem), give it fstab's mode,
+  # owner and SELinux label, keep the replaced version as .fspi-prev, then
+  # rename over fstab — a crash or full disk never leaves a half-written fstab.
+  fstab_tmp=$(run_sudo mktemp "${FSTAB}.fspi-new.XXXXXX")
+  cleanup_fstab_tmp() {
+    if [[ -n "${fstab_tmp:-}" ]]; then
+      run_sudo rm -f "$fstab_tmp"
+    fi
+  }
+  trap cleanup_fstab_tmp EXIT
+  printf '%s\n' "$desired" | run_sudo tee "$fstab_tmp" >/dev/null
+  run_sudo chmod --reference="$FSTAB" "$fstab_tmp"
+  run_sudo chown --reference="$FSTAB" "$fstab_tmp"
+  if selinuxenabled 2>/dev/null; then
+    run_sudo chcon --reference="$FSTAB" "$fstab_tmp"
+  fi
+  run_sudo cp -a "$FSTAB" "${FSTAB}.fspi-prev"
+  run_sudo mv -f "$fstab_tmp" "$FSTAB"
+  fstab_tmp=
+  trap - EXIT
 fi
 
 # --- Activate the automount units now ---
@@ -89,13 +115,22 @@ fi
 # fstab; they stay inactive until started, so without this a fresh `ls` on a
 # mount point would silently do nothing until the next reboot. Starting an
 # already-active automount unit is a harmless no-op, so this is idempotent.
+# systemd refuses to start an automount on a path that is already a mount point
+# (e.g. mounted by hand), so those are skipped, and a unit that still fails to
+# start only warns — the fstab entries are in place either way.
 run_sudo systemctl daemon-reload
-automount_units=()
 for mp in "${MOUNT_POINTS[@]}"; do
-  automount_units+=("$(systemd-escape -p --suffix=automount "$mp")")
+  unit=$(systemd-escape -p --suffix=automount "$mp")
+  if systemctl is-active --quiet "$unit"; then
+    log_debug "Automount already active: $unit"
+  elif mountpoint -q "$mp"; then
+    log_debug "$mp is already mounted, not starting $unit"
+  else
+    log_info "Activating automount unit: $unit"
+    run_sudo systemctl start "$unit" \
+      || log_warn "Could not start $unit — check: systemctl status $unit"
+  fi
 done
-log_info "Activating automount units: ${automount_units[*]}"
-run_sudo systemctl start "${automount_units[@]}"
 
 log_info "Optional Samba/CIFS mount setup complete"
 log_info "  Fill password:   sudoedit $CRED_DIR/nas.cred  (from Bitwarden)"

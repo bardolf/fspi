@@ -1,10 +1,14 @@
 [Unit]
 Description=Mirror Dropbox to %h/Dropbox via rclone sync (read-only, one-way)
 Documentation=https://rclone.org/commands/rclone_sync/
-After=network-online.target
-Wants=network-online.target
 
 [Service]
 Type=oneshot
+# Skip (not fail) until the 'dropbox' rclone remote exists (`rclone config`).
+# rclone.conf alone does not say which remotes are configured.
+ExecCondition=/bin/sh -c '/usr/bin/rclone listremotes 2>/dev/null | grep -qx dropbox:'
+# The user manager cannot see the system network-online.target, so After=/Wants=
+# on it do nothing; wait for the network (up to 60 s) right before the run.
+ExecStartPre=/usr/bin/nm-online -q -t 60
 ExecStart=/usr/bin/rclone sync dropbox: %h/Dropbox --max-delete 50
 Nice=10

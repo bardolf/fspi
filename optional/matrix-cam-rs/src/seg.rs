@@ -41,7 +41,10 @@ impl Segmenter {
       .map_err(oe)?
       .commit_from_file(model)
       .map_err(oe)?;
-    let input = sess.inputs()[0].name().to_string();
+    let input = sess.inputs().first().ok_or_else(|| anyhow!("segmentation model has no inputs"))?.name().to_string();
+    if sess.outputs().is_empty() {
+      bail!("segmentation model has no outputs");
+    }
     Ok(Segmenter { sess, input, small: vec![0; MW * MH * 3], sums: Vec::new(), x: vec![0.0; 3 * MW * MH], prev: None, scratch: Scratch::default() })
   }
 
@@ -56,6 +59,9 @@ impl Segmenter {
     }
     let t = TensorRef::from_array_view(([1usize, 3, MH, MW], &self.x[..])).map_err(oe)?;
     let outputs = self.sess.run(ort::inputs![self.input.as_str() => t]).map_err(oe)?;
+    if outputs.len() == 0 {
+      bail!("segmentation model gave no output");
+    }
     let (_, a) = outputs[0].try_extract_tensor::<f32>().map_err(oe)?;
     if a.len() != plane {
       bail!("segmentation output has {} values, not {plane}", a.len());

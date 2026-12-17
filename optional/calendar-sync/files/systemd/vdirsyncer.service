@@ -1,10 +1,14 @@
 [Unit]
 Description=Synchronize calendars with vdirsyncer
 Documentation=https://vdirsyncer.pimutils.org/
-After=network-online.target
-Wants=network-online.target
+# Until `vdirsyncer discover` has done the OAuth flow there is no token, so the
+# run is skipped (not failed) on a fresh install.
+ConditionPathExists=%h/.config/vdirsyncer/google_calendar_token
 
 [Service]
 Type=oneshot
+# The user manager cannot see the system network-online.target, so After=/Wants=
+# on it do nothing; wait for the network (up to 60 s) right before the run.
+ExecStartPre=/usr/bin/nm-online -q -t 60
 ExecStart=/usr/bin/vdirsyncer sync
 Nice=10

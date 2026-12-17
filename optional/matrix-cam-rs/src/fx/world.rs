@@ -153,8 +153,15 @@ impl Procs {
     }
   }
 
+  /// Most of a child's stdout that is read (a news page, yt-dlp's few lines): what is
+  /// fetched from the network must not grow without bound. Past it the pipe is closed,
+  /// the child dies on it (or at the timeout) and the run is an error.
+  const MAX_STDOUT: u64 = 8 << 20;
+  /// Most of its stderr kept (only the last line is ever shown).
+  const MAX_STDERR: u64 = 64 << 10;
+
   /// subprocess.run(cmd, capture_output=True, timeout=...): the exit status, stdout and
-  /// stderr; Err when it cannot start, times out or the worker stops.
+  /// stderr; Err when it cannot start, times out, says too much or the worker stops.
   fn run(&self, mut cmd: Command, timeout: Duration) -> Result<(ExitStatus, Vec<u8>, String), String> {
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = self.spawn(&mut cmd)?;
@@ -165,20 +172,24 @@ impl Procs {
     };
     let deadline = Instant::now() + timeout;
     let (st, out, err) = std::thread::scope(|s| {
+      // the pipes are dropped (closed) when the limit is reached, not drained further
       let o = s.spawn(move || {
         let mut v = Vec::new();
-        let _ = so.read_to_end(&mut v);
+        let _ = (&mut so).take(Self::MAX_STDOUT + 1).read_to_end(&mut v);
         v
       });
       let e = s.spawn(move || {
         let mut v = Vec::new();
-        let _ = se.read_to_end(&mut v);
+        let _ = (&mut se).take(Self::MAX_STDERR).read_to_end(&mut v);
         v
       });
       let st = self.reap(&mut child, Some(deadline));
       (st, o.join().unwrap_or_default(), e.join().unwrap_or_default())
     });
     let name = cmd.get_program().to_string_lossy().into_owned();
+    if out.len() as u64 > Self::MAX_STDOUT {
+      return Err(format!("{name}: output over {} MiB", Self::MAX_STDOUT >> 20));
+    }
     match st {
       Err(e) if self.stopped() => Err(format!("{name}: stopped ({e})")),
       Err(e) => Err(format!("{name}: {e} after {} s", timeout.as_secs())),
@@ -262,7 +273,24 @@ fn ticker_items(procs: &Procs) -> Vec<String> {
     Ok(page) => items.extend(ppf_items(&page)),
     Err(e) => eprintln!("matrix-cam: ticker: PPF news failed ({e})"),
   }
+  bounded(items)
+}
+
+/// At most this many crawl items, each at most this many characters: the strip is one
+/// picture as wide as all the text, and the text comes from pages out of our hands.
+const MAX_ITEMS: usize = 12;
+const MAX_ITEM_CHARS: usize = 200;
+
+/// The items cut to MAX_ITEMS of at most MAX_ITEM_CHARS characters (… marks a cut).
+fn bounded(items: Vec<String>) -> Vec<String> {
   items
+    .into_iter()
+    .take(MAX_ITEMS)
+    .map(|i| match i.char_indices().nth(MAX_ITEM_CHARS - 1) {
+      Some((at, _)) if i.chars().count() > MAX_ITEM_CHARS => format!("{}…", &i[..at]),
+      _ => i,
+    })
+    .collect()
 }
 
 fn weather_item(city: &str, json: &str) -> Result<String, String> {
@@ -460,7 +488,7 @@ fn read_cache(path: &Path) -> Option<(Vec<String>, f64)> {
   let v: Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
   let time = v.get("time")?.as_f64()?;
   let items = v.get("items")?.as_array()?.iter().filter_map(|i| i.as_str().map(str::to_string)).collect();
-  Some((items, time))
+  Some((bounded(items), time))
 }
 
 fn write_cache(path: &Path, time: f64, items: &[String]) -> std::io::Result<()> {
@@ -1370,6 +1398,16 @@ mod tests {
   use super::*;
   use crate::canvas::Filter;
   use crate::testkit;
+
+  #[test]
+  fn ticker_items_are_bounded() {
+    let long = "é".repeat(5000);
+    let items = bounded(vec![long.clone(); 50]);
+    assert_eq!(items.len(), MAX_ITEMS);
+    assert!(items.iter().all(|i| i.chars().count() == MAX_ITEM_CHARS && i.ends_with('…')));
+    let short = "x".repeat(MAX_ITEM_CHARS);
+    assert_eq!(bounded(vec![short.clone()]), [short]);
+  }
 
   /// The Python filter's blurred background (blur_image, radius 12).
   fn blurred(img: &Rgb) -> Rgb {

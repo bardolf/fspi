@@ -150,13 +150,26 @@ funguje, tak jsem to nechal být.
 
 ## Síť s váhami
 
-Bez sítě engine nenaběhne. Sítě jsou na <https://storage.lczero.org/files/>.
+Bez sítě engine nenaběhne. Relay (`optional/chess-relay/files/lc0-relay`)
+používá **BT4** a má ji natvrdo v `NET=`:
+
+```
+/home/milan/opt/lc0/networks/BT4-1024x15x32h-swa-6147500-policytune-332.pb.gz
+```
+
+Proč BT4 a ne rychlejší T82, viz „Výkon" níže. `optional/chess-relay/setup.sh`
+varuje, když soubor chybí. Sítě jsou na <https://storage.lczero.org/files/>
+(přehled doporučených s odkazy: <https://lczero.org/play/networks/bestnets/>);
+soubor ulož přesně pod tímhle jménem, nebo uprav `NET=` v `lc0-relay`:
 
 ```bash
 mkdir -p ~/opt/lc0/networks && cd ~/opt/lc0/networks
-NET=768x15x24h-t82-swa-11264000.pb.gz
-curl -sSL -C - -o "$NET" "https://storage.lczero.org/files/$NET"
+NET=BT4-1024x15x32h-swa-6147500-policytune-332.pb.gz
+curl -sSL -C - -o "$NET" "<odkaz na $NET>"
 ```
+
+(Měření níže pracují i s T82 `768x15x24h-t82-swa-11264000.pb.gz` a T79 —
+ty relay nepoužívá.)
 
 Pozor na `curl -#` v pipe — progress bar způsobí SIGPIPE a stahování se
 utne v půlce. Buď `-s`, nebo bez pipe.
@@ -197,29 +210,39 @@ síly hry.)
 GPU proti CPU vychází zhruba **240×**, takže akcelerace rozhodně stojí za tu
 námahu s ROCm.
 
-## Wrapper a konfigurace
+## Spouštění: relay a volitelný wrapper
 
-`~/opt/lc0/lc0.config`:
+Žádný `lc0.config` se nepoužívá. Síťovou službu (port 3457, viz
+`chess-relay-setup.md`) spouští `/usr/local/bin/lc0-relay`
+(z `optional/chess-relay/files/lc0-relay`), který všechno předá na
+příkazové řádce:
 
+```bash
+export HSA_OVERRIDE_GFX_VERSION=10.3.0
+… | /home/milan/opt/lc0/build/rocm/lc0 \
+      --weights=/home/milan/opt/lc0/networks/BT4-1024x15x32h-swa-6147500-policytune-332.pb.gz \
+      --backend=onnx-rocm --threads="${LC0_THREADS:-2}"
 ```
---weights=/home/milan/opt/lc0/networks/768x15x24h-t82-swa-11264000.pb.gz
---backend=onnx-rocm
-```
 
-`~/.local/bin/lc0` (spustitelný, `~/.local/bin` je v PATH):
+Před lc0 je v rouře filtr, který zahazuje klientské `setoption` na volby
+s cestou nebo backendem a po 15 minutách bez vstupu instanci ukončí.
+
+Pro lokální šachové GUI (CuteChess, Arena, Scid) se hodí vlastní wrapper
+`~/.local/bin/lc0` se stejnými přepínači — repo ho **nenasazuje**:
 
 ```bash
 #!/usr/bin/env bash
 export HSA_OVERRIDE_GFX_VERSION=10.3.0
-exec /home/milan/opt/lc0/build/rocm/lc0 --config=/home/milan/opt/lc0/lc0.config "$@"
+exec /home/milan/opt/lc0/build/rocm/lc0 \
+  --weights=/home/milan/opt/lc0/networks/BT4-1024x15x32h-swa-6147500-policytune-332.pb.gz \
+  --backend=onnx-rocm "$@"
 ```
 
-Ten export je jádro celé věci — proto wrapper existuje. Šachová GUI (CuteChess,
-Arena, Scid) se na engine odkazují právě na `~/.local/bin/lc0` a env proměnnou
-by jinak nenastavila.
+Ten export je jádro celé věci — GUI by env proměnnou jinak nenastavila.
 
 Cesty jsou absolutní a s natvrdo zadaným `/home/milan` — **na jiném stroji je
-přepiš.**
+přepiš** (v `lc0-relay`: `LC0_BIN`, `NET`; v `optional/chess-relay/setup.sh`:
+`LC0_BIN`; případně ve wrapperu).
 
 ## Ověření
 
@@ -231,9 +254,9 @@ clinfo | grep -E "Device Name|Board Name"        # → gfx1032, AMD Radeon RX 66
 HSA_OVERRIDE_GFX_VERSION=10.3.0 ~/opt/lc0/build/rocm/lc0 benchmark \
   --backend=onnx-rocm --weights=<sit> --nodes=20000
 
-# 3. Mluví UCI? (GUI ho takhle řídí)
+# 3. Mluví UCI? (GUI ho takhle řídí; přes relay, nebo `| lc0` s wrapperem výše)
 { printf 'uci\nisready\nposition startpos moves e2e4 e7e5\ngo nodes 500\n'; sleep 120; \
-  printf 'quit\n'; } | lc0 | grep -E "id name|bestmove"
+  printf 'quit\n'; } | nc 127.0.0.1 3457 | grep -E "id name|bestmove"
 # → id name Lc0 v0.33.0-dev...
 # → bestmove g1f3 ponder b8c6
 ```
@@ -266,11 +289,11 @@ a kompilují ROCm kernely. Není to zamrznutí. GUI na to nechej čas.
 
 ## Poznámky k replikaci
 
-- Cesty v `lc0.config` a wrapperu jsou absolutní → přepsat.
+- Cesty v `lc0-relay` (a v případném wrapperu) jsou absolutní → přepsat.
 - `HSA_OVERRIDE_GFX_VERSION` se řídí **cílovou** kartou:
   gfx1032/gfx1031 → `10.3.0`; na gfx1030 a gfx110x se dá vynechat.
   Aktuální target zjistíš přes `clinfo | grep "Device Name"`.
-- Instalace zabere ~3 GB balíčků + ~520 MB v `~/opt/lc0` (z toho ~280 MB sítě).
+- Instalace zabere ~3 GB balíčků + build v `~/opt/lc0` a síť (BT4 ~365 MB).
 - ROCm stack se při aktualizacích Fedory občas rozbije. Kdyby lc0 po
   aktualizaci spadl, zkus přestavět: `ninja -C ~/opt/lc0/build/rocm`.
 

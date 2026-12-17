@@ -122,6 +122,10 @@ def _http(req: request.Request) -> object:
     except error.HTTPError as e:
         body = e.read().decode(errors="replace")
         sys.exit(f"{req.get_method()} {req.full_url} failed: {e.code} {body}")
+    except error.URLError as e:
+        # network down, DNS failure, TLS error, … (HTTPError is a subclass,
+        # so it must be caught first, above)
+        sys.exit(f"{req.get_method()} {req.full_url} failed: {e.reason}")
 
 
 def http_post_form(url: str, data: dict) -> dict:
@@ -159,8 +163,17 @@ def refresh_access_token(creds: dict) -> str:
     if new_refresh and new_refresh != creds["refresh_token"]:
         creds["refresh_token"] = new_refresh
         tmp = CRED_PATH.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(creds, indent=2))
-        os.chmod(tmp, 0o600)
+        # create the temp file 0600 from the start, so the new refresh token
+        # is never readable by others, not even briefly (umask only narrows
+        # it); a leftover tmp from an interrupted run may have wider bits,
+        # so remove it and create a fresh one
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(json.dumps(creds, indent=2))
         os.replace(tmp, CRED_PATH)
     return resp["access_token"]
 

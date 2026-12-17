@@ -23,7 +23,7 @@ fi
 CRED_PATH="$HOME/.config/strava/credentials.json"
 if [[ ! -f "$CRED_PATH" ]]; then
   log_warn "No Strava credentials at $CRED_PATH"
-  log_warn "  Timer will install but the service will fail until you complete"
+  log_warn "  Timer will install but each run is skipped until you complete"
   log_warn "  the one-time OAuth setup documented at the top of strava-cleanup.py"
 fi
 

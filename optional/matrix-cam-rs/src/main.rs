@@ -173,7 +173,7 @@ fn find_ort(given: Option<&Path>) -> Option<PathBuf> {
   let lib_in = |dir: &Path| -> Option<PathBuf> {
     let mut libs: Vec<_> = std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).collect();
     libs.retain(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("libonnxruntime.so")));
-    libs.sort();
+    libs.sort_by_cached_key(|p| version_key(p));
     libs.pop()
   };
   for dir in ["/usr/lib64", "/usr/lib"] {
@@ -183,8 +183,17 @@ fn find_ort(given: Option<&Path>) -> Option<PathBuf> {
   }
   let mut pys: Vec<_> = std::fs::read_dir("/usr/lib64").ok()?.flatten().map(|e| e.path()).collect();
   pys.retain(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("python3")));
-  pys.sort();
+  pys.sort_by_cached_key(|p| version_key(p));
   pys.iter().rev().find_map(|py| lib_in(&py.join("site-packages/onnxruntime/capi")))
+}
+
+/// The numbers in a file name, for sorting by version: libonnxruntime.so.1.20.1 ->
+/// [1, 20, 1], python3.13 -> [3, 13]; so .so.1.20 comes after .so.1.9, not before as
+/// a plain string sort has it. The name itself breaks ties.
+fn version_key(p: &Path) -> (Vec<u64>, String) {
+  let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+  let nums = name.split(|c: char| !c.is_ascii_digit()).filter(|s| !s.is_empty()).map(|s| s.parse().unwrap_or(u64::MAX)).collect();
+  (nums, name)
 }
 
 fn sd_notify(msg: &str) {
@@ -219,6 +228,13 @@ struct Wants {
   /// the camera picture flipped left to right first (everything else is drawn on it, so
   /// the effects read the right way round either way)
   mirror: AtomicBool,
+}
+
+/// What the reader needs to know of the effects, from the main thread's fx.
+fn publish_wants(wants: &Wants, fx: &pipeline::Effects) {
+  wants.blur.store(fx.modes["blur"], Ordering::Relaxed);
+  wants.mirror.store(fx.modes["mirror"], Ordering::Relaxed);
+  wants.face_every_frame.store(fx.face_every_frame(), Ordering::Relaxed);
 }
 
 /// Where the frames come from: the camera, or a still picture (testing).
@@ -506,6 +522,9 @@ fn run(args: Args) -> Result<()> {
   let mut fx = pipeline::Effects::new(w, h, args.fps as f32, args.font_size, rng.fork(), args.blur > 0.0, args.rain, args.rain_behind, facedet.is_some())?;
   fx.modes.insert("mirror", args.mirror);
   let wants = Wants::default();
+  // before the reader thread starts: it must not take a first frame with blur off
+  // while the options say on
+  publish_wants(&wants, &fx);
 
   let mut sink = Out::open(&output, w, h, args.fps)?;
   let viewers = if output.starts_with("/dev/") {
@@ -553,6 +572,11 @@ fn run(args: Args) -> Result<()> {
     std::panic::set_hook(Box::new(move |info| {
       default(info);
       remove_control_files(&pidf, &fifo, &menu);
+      // Out now, with a plain exit status, before panic = "abort" raises SIGABRT: a core
+      // dump would keep recent camera frames on disk (systemd-coredump). _exit, not
+      // exit: no atexit handlers (onnxruntime's) while the other thread still runs.
+      // SAFETY: _exit only ends the process
+      unsafe { libc::_exit(101) }
     }));
   }
   let apply_commands = |fx: &mut pipeline::Effects, script: Option<u64>| -> bool {
@@ -586,9 +610,7 @@ fn run(args: Args) -> Result<()> {
       if quitting() {
         break Ok(());
       }
-      wants.blur.store(fx.modes["blur"], Ordering::Relaxed);
-      wants.mirror.store(fx.modes["mirror"], Ordering::Relaxed);
-      wants.face_every_frame.store(fx.face_every_frame(), Ordering::Relaxed);
+      publish_wants(&wants, &fx);
       let watched = gate.wanted();
       let wait = if watched { Duration::from_secs(1) / args.fps } else { Duration::from_millis(500) };
       match rx.recv_timeout(wait) {
@@ -695,6 +717,24 @@ fn main() {
   if let Err(e) = run(args) {
     eprintln!("matrix-cam-rs: {e:#}");
     std::process::exit(1);
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn ort_versions_sort_numerically() {
+    let mut libs: Vec<PathBuf> = ["libonnxruntime.so.1.20.1", "libonnxruntime.so", "libonnxruntime.so.1.9.0", "libonnxruntime.so.1"]
+      .iter()
+      .map(|n| Path::new("/usr/lib64").join(n))
+      .collect();
+    libs.sort_by_cached_key(|p| version_key(p));
+    assert_eq!(libs.last().unwrap().file_name().unwrap(), "libonnxruntime.so.1.20.1");
+    let mut pys = vec![PathBuf::from("python3.13"), PathBuf::from("python3.9"), PathBuf::from("python3")];
+    pys.sort_by_cached_key(|p| version_key(p));
+    assert_eq!(pys, [PathBuf::from("python3"), PathBuf::from("python3.9"), PathBuf::from("python3.13")]);
   }
 }
 

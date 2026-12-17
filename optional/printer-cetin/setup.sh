@@ -45,7 +45,18 @@ else
   run_sudo install -m 600 -o root -g root "$STEP_DIR/files/cetin-printer.cred.example" "$CRED"
 fi
 
-cred_get() { run_sudo grep -E "^$1=" "$CRED" 2>/dev/null | head -1 | cut -d= -f2-; }
+# Prints the value of the first "key=" line, or nothing when there is none
+# (grep exit 1 is not an error here; the empty-password branch below reports it).
+cred_get() {
+  local out rc=0
+  out=$(run_sudo grep -E "^$1=" "$CRED") || rc=$?
+  if [[ $rc -gt 1 ]]; then
+    log_error "Cannot read $CRED (grep exit $rc)" >&2
+    exit 1
+  fi
+  out=${out%%$'\n'*}
+  printf '%s\n' "${out#*=}"
+}
 USERNAME=$(cred_get username); USERNAME=${USERNAME:-$DEFAULT_USER}
 PASSWORD=$(cred_get password)
 
@@ -84,19 +95,43 @@ fi
 # Option1=True marks the duplex unit as installed. The generic PS PPD ships it
 # as *False with a UIConstraint that disables Duplex, so without this apps grey
 # out 2-sided printing. We always (re)assert it so a refresh can't lose it.
+#
+# $URI may contain the AD password, and sudo logs its whole command line to the
+# journal. So the URI never appears as an argument: it goes to a root shell on
+# stdin and only there becomes lpadmin's -v. Args: queue name, then the rest of
+# the lpadmin options (kept in the original order: -p QUEUE -v URI ...).
+lpadmin_with_uri() {
+  # shellcheck disable=SC2016  # expanded by the root shell, not here
+  printf '%s\n' "$URI" | run_sudo bash -c \
+    'IFS= read -r uri; exec lpadmin -p "$1" -v "$uri" "${@:2}"' lpadmin-with-uri "$@"
+}
+
+# Did the device URI change? printers.conf stores it verbatim as "DeviceURI <uri>";
+# lpstat -v shows it with the password stripped, so compare as root, again with
+# the URI on stdin (grep -f -) rather than on the command line.
+uri_unchanged() {
+  printf 'DeviceURI %s\n' "$URI" | run_sudo grep -Fxqf - /etc/cups/printers.conf 2>/dev/null
+}
+
 if lpstat -p "$QUEUE" >/dev/null 2>&1; then
+  uri_changed=1
+  if uri_unchanged; then
+    uri_changed=0
+  fi
   log_debug "Refreshing existing queue '$QUEUE' (auth=$AUTH)"
-  run_sudo lpadmin -p "$QUEUE" -v "$URI" -o auth-info-required="$AUTH" -o Option1=True
+  lpadmin_with_uri "$QUEUE" -o auth-info-required="$AUTH" -o Option1=True
+
+  # With baked creds, drop jobs still held by a previous per-job-auth config.
+  # Only meaningful when the URI (and with it the auth mode) just changed.
+  if [[ "$AUTH" == none && "$uri_changed" -eq 1 ]]; then
+    log_info "Device URI changed — cancelling jobs held by the old config"
+    cancel -a "$QUEUE" 2>/dev/null || true
+  fi
 else
   log_info "Creating queue '$QUEUE' (auth=$AUTH)"
-  run_sudo lpadmin -p "$QUEUE" -v "$URI" -m "$PPD" \
+  lpadmin_with_uri "$QUEUE" -m "$PPD" \
     -o auth-info-required="$AUTH" -o printer-is-shared=false -E \
     -o Option1=True -o Duplex=DuplexNoTumble
-fi
-
-# With baked creds, drop any jobs left held by a previous per-job-auth config.
-if [[ "$AUTH" == none ]]; then
-  cancel -a "$QUEUE" 2>/dev/null || true
 fi
 
 # --- Convenience: expose scripts/print-cetin.sh on PATH as `print-cetin` ---

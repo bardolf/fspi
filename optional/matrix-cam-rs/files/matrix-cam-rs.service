@@ -1,6 +1,10 @@
 [Unit]
 Description=Matrix Cam: webcam with Matrix rain and the effects menu on the v4l2loopback device
 Documentation=file://%h/projects/fspi/optional/matrix-cam-rs/README.md
+# Restart (below) gives up after 5 failed starts within 2 minutes: a filter that cannot
+# start at all (no camera, no loopback device, a bad model) does not loop forever.
+StartLimitIntervalSec=120
+StartLimitBurst=5
 
 # On demand only (no [Install]): `matrix-cam on|off` (~/.local/bin/matrix-cam). Uses the
 # real camera (and the CPU) only while an app reads the Matrix Cam device; otherwise it
@@ -18,5 +22,11 @@ Environment=MATRIX_CAM_RS_ARGS=
 EnvironmentFile=-%h/.config/matrix-cam/env
 ExecStart=%h/.local/bin/matrix-cam-rs $MATRIX_CAM_RS_ARGS
 TimeoutStartSec=20
-Restart=no
+# A crash (a panic exits 101) or a camera error mid-call must not leave the virtual camera
+# dead. `matrix-cam off` is `systemctl --user stop`, which systemd never restarts, and
+# SIGTERM ends the filter with status 0 anyway.
+Restart=on-failure
+RestartSec=2
+# exit 2 = bad options (MATRIX_CAM_RS_ARGS): a restart would not fix that
+RestartPreventExitStatus=2
 KillMode=mixed

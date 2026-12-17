@@ -33,7 +33,8 @@ if [[ -e "$VM_DIR/win11.vmx" ]]; then
 fi
 
 iso="${1:-}"
-if [[ -z "$iso" ]]; then
+# Bez ~/Downloads by find pod pipefail shodil skript dřív, než se ukáže nápověda.
+if [[ -z "$iso" && -d "$HOME/Downloads" ]]; then
   iso=$(find "$HOME/Downloads" -maxdepth 1 -iname 'win*11*.iso' -printf '%T@ %p\n' |
     sort -nr | head -1 | cut -d' ' -f2-)
 fi
@@ -81,8 +82,10 @@ else
 fi
 
 # --- .vmx ---
-sed -e "s|@WINDOWS_ISO@|$iso|" \
-  -e "s|@SHARED_DIR@|$SHARED_DIR|" \
+# Cesty jdou do náhrady v sedu: \, & a oddělovač | v nich musí být escapované.
+sed_repl_escape() { printf '%s' "$1" | sed -e 's/[\\|&]/\\&/g'; }
+sed -e "s|@WINDOWS_ISO@|$(sed_repl_escape "$iso")|" \
+  -e "s|@SHARED_DIR@|$(sed_repl_escape "$SHARED_DIR")|" \
   -e "s|@MEMSIZE@|$VM_MEM_MB|" \
   -e "s|@VCPUS@|$VM_CPUS|g" \
   "$STEP_DIR/files/win11.vmx" >"$VM_DIR/win11.vmx"

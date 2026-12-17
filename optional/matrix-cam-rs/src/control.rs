@@ -104,8 +104,21 @@ pub fn runtime_path(name: &str) -> PathBuf {
 pub fn running_pid(pidf: &Path) -> Option<u32> {
   let pid: u32 = std::fs::read_to_string(pidf).ok()?.trim().parse().ok()?;
   let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
-  let is_filter = |pat: &[u8]| cmdline.windows(pat.len()).any(|w| w == pat);
-  (pid != std::process::id() && (is_filter(b"matrix-cam.py") || is_filter(b"matrix-cam-rs"))).then_some(pid)
+  (pid != std::process::id() && is_filter_cmdline(&cmdline)).then_some(pid)
+}
+
+/// Whether a /proc/PID/cmdline is a matrix-cam filter: the program itself is matrix-cam-rs,
+/// or a python runs matrix-cam.py (its first argument that is not an option). Exact on the
+/// file name, not a substring anywhere: a PID reused by, say, `journalctl -u matrix-cam-rs`
+/// is not the filter.
+pub(crate) fn is_filter_cmdline(cmdline: &[u8]) -> bool {
+  let mut args = cmdline.split(|&b| b == 0).filter(|a| !a.is_empty());
+  let base = |a: &[u8]| -> Vec<u8> { a.rsplit(|&b| b == b'/').next().unwrap_or(a).to_vec() };
+  let Some(prog) = args.next().map(base) else { return false };
+  if prog == b"matrix-cam-rs" {
+    return true;
+  }
+  prog.starts_with(b"python") && args.find(|a| !a.starts_with(b"-")).is_some_and(|a| base(a) == b"matrix-cam.py")
 }
 
 /// The command FIFO, opened read-write: the filter itself then always counts as a writer,
@@ -156,4 +169,22 @@ pub fn write_menu(path: &Path, modes: &HashMap<&'static str, bool>, hidden: &[&s
   }
   drop(f);
   std::fs::rename(tmp, path)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn filter_cmdline_is_exact() {
+    assert!(is_filter_cmdline(b"/home/u/.local/bin/matrix-cam-rs\0--rain\0"));
+    assert!(is_filter_cmdline(b"matrix-cam-rs\0"));
+    assert!(is_filter_cmdline(b"python3\0-u\0/home/u/scripts/matrix-cam.py\0--blur\0"));
+    assert!(is_filter_cmdline(b"/usr/bin/python3.13\0./matrix-cam.py\0"));
+    assert!(!is_filter_cmdline(b"journalctl\0--user\0-u\0matrix-cam-rs\0"));
+    assert!(!is_filter_cmdline(b"vim\0matrix-cam.py\0"));
+    assert!(!is_filter_cmdline(b"python3\0other.py\0matrix-cam.py\0"));
+    assert!(!is_filter_cmdline(b"/tmp/matrix-cam-rs-old\0"));
+    assert!(!is_filter_cmdline(b""));
+  }
 }

@@ -48,7 +48,7 @@ sudo tee /etc/pam.d/swaylock > /dev/null << 'EOF'
 # PAM configuration for swaylock
 # Password first, fingerprint on empty Enter
 auth  sufficient  pam_unix.so nullok
-auth  sufficient  pam_fprintd.so ignore-empty-password
+auth  sufficient  pam_fprintd.so
 auth  required    pam_deny.so
 EOF
 
@@ -86,9 +86,9 @@ Password fallback always works, so you cannot get locked out.
 The PAM auth stack is evaluated top to bottom:
 
 ```
-auth  sufficient  pam_unix.so nullok                   # 1. try password
-auth  sufficient  pam_fprintd.so ignore-empty-password  # 2. try fingerprint
-auth  required    pam_deny.so                           # 3. deny if both fail
+auth  sufficient  pam_unix.so nullok    # 1. try password
+auth  sufficient  pam_fprintd.so        # 2. try fingerprint
+auth  required    pam_deny.so           # 3. deny if both fail
 ```
 
 1. `pam_unix.so nullok` -- checks the typed password. If you typed a correct
@@ -96,15 +96,26 @@ auth  required    pam_deny.so                           # 3. deny if both fail
    access). If the password is wrong or empty, it fails and PAM moves to the
    next line.
 
-2. `pam_fprintd.so ignore-empty-password` -- activates the fingerprint reader.
-   The `ignore-empty-password` flag is key: when you pressed Enter with an
-   empty input, `pam_unix.so` failed, and now `pam_fprintd.so` takes over and
-   waits for a finger touch. If the fingerprint matches, access is granted.
+2. `pam_fprintd.so` -- activates the fingerprint reader and waits for a finger
+   touch. If the fingerprint matches, access is granted. It is reached
+   whenever `pam_unix.so` failed: an empty Enter **and a mistyped password**
+   both end up at the fingerprint prompt. Nothing about the typed input is
+   passed to it — this is purely the module order. (pam_fprintd only knows
+   the options `debug`, `max-tries=` and `timeout=`; older versions of this
+   config had an `ignore-empty-password` flag here, which pam_fprintd
+   silently ignores.)
 
 3. `pam_deny.so` -- if both modules above failed, deny access.
 
 The order matters: password first means typing a password and pressing Enter
 works instantly without ever touching the sensor.
+
+After a **wrong** password swaylock therefore does not reject at once: it
+keeps "verifying" while pam_fprintd waits for a finger — until a matching
+finger, too many non-matching touches, or pam_fprintd's own timeout (the
+defaults of fprintd-pam: 3 tries, 30 s). Then the attempt fails and you can
+type the password again. Touching the sensor with an enrolled finger at that
+point unlocks, which is fine — it is the same as the fingerprint path.
 
 ## Troubleshooting
 
@@ -164,7 +175,7 @@ chains into `system-auth`, this propagates to swaylock.
 
 ### The problem
 
-With `pam_fprintd.so` listed FIRST (without `ignore-empty-password`):
+With `pam_fprintd.so` listed FIRST:
 
 1. You start typing your password in swaylock.
 2. You press Enter to submit it.
@@ -182,19 +193,19 @@ AND touch the sensor. This defeats the purpose of having a password fallback.
 
 ### Why the custom config fixes this
 
-The custom `/etc/pam.d/swaylock` reverses the order and adds
-`ignore-empty-password`:
+The custom `/etc/pam.d/swaylock` reverses the order:
 
 ```
-auth  sufficient  pam_unix.so nullok                    ← password FIRST
-auth  sufficient  pam_fprintd.so ignore-empty-password  ← fingerprint SECOND
+auth  sufficient  pam_unix.so nullok    ← password FIRST
+auth  sufficient  pam_fprintd.so        ← fingerprint SECOND
 ```
 
 - Password path: `pam_unix.so` runs first, checks the password, succeeds.
   `pam_fprintd.so` is never reached. No sensor touch needed.
 - Fingerprint path: empty Enter makes `pam_unix.so` fail, then
-  `pam_fprintd.so` activates with `ignore-empty-password` so it knows to
-  wait for a finger instead of rejecting the empty input.
+  `pam_fprintd.so` activates and waits for a finger. A wrong password takes
+  the same path (see "How it works" above) — the order alone decides this,
+  no module option is involved.
 
 ### Disabling authselect with-fingerprint
 

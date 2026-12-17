@@ -42,8 +42,12 @@ fi
 if check_command vmware; then
   log_debug "VMware Workstation already installed: $(vmware --version 2>/dev/null)"
 else
-  bundle=$(find "$HOME/Downloads" -maxdepth 1 -name 'VMware-Workstation-Full-*.x86_64.bundle' -printf '%T@ %p\n' |
-    sort -nr | head -1 | cut -d' ' -f2-)
+  bundle=
+  # Bez ~/Downloads by find pod pipefail shodil skript dřív, než se ukáže nápověda.
+  if [[ -d "$HOME/Downloads" ]]; then
+    bundle=$(find "$HOME/Downloads" -maxdepth 1 -name 'VMware-Workstation-Full-*.x86_64.bundle' -printf '%T@ %p\n' |
+      sort -nr | head -1 | cut -d' ' -f2-)
+  fi
   if [[ -z "$bundle" ]]; then
     log_error "No VMware-Workstation-Full-*.x86_64.bundle in ~/Downloads"
     log_error "Get it (Broadcom login): https://support.broadcom.com/group/ecx/free-downloads"

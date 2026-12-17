@@ -34,6 +34,16 @@ else
   log_warn "  The lc0 socket will be installed but every connection will fail."
 fi
 
+# Síť je natvrdo v lc0-relay (NET=...), tady se jen kontroluje, že existuje.
+LC0_NET=$(sed -n 's/^NET=//p' "$STEP_DIR/files/lc0-relay")
+if [[ -n "$LC0_NET" && -f "$LC0_NET" ]]; then
+  log_debug "Lc0 network present: $LC0_NET"
+else
+  log_warn "Lc0 network not found: ${LC0_NET:-<no NET= line in lc0-relay>}"
+  log_warn "  Download it first — see lc0-amd-setup.md in the project root."
+  log_warn "  Every lc0 connection will fail until it is there."
+fi
+
 # --- Relay skripty do /usr/local/bin ---
 install_root_file() {
   local src="$1" dest="$2" mode="$3"
@@ -51,6 +61,7 @@ install_root_file "$STEP_DIR/files/lc0-relay"       /usr/local/bin/lc0-relay    
 # --- Systemd units ---
 UNITS=(stockfish.socket stockfish@.service lc0.socket lc0@.service)
 units_changed=0
+sockets_changed=()
 for unit in "${UNITS[@]}"; do
   if run_sudo cmp -s "$STEP_DIR/files/$unit" "/etc/systemd/system/$unit"; then
     log_debug "Unit already up-to-date: $unit"
@@ -58,6 +69,9 @@ for unit in "${UNITS[@]}"; do
     log_info "Installing unit: $unit"
     run_sudo install -m 644 -o root -g root "$STEP_DIR/files/$unit" "/etc/systemd/system/$unit"
     units_changed=1
+    if [[ "$unit" == *.socket ]]; then
+      sockets_changed+=("$unit")
+    fi
   fi
 done
 
@@ -67,6 +81,14 @@ if [[ "$units_changed" -eq 1 ]]; then
 else
   log_debug "No unit changed, skipping daemon-reload"
 fi
+
+# Naslouchající socket si změny v [Socket] (např. MaxConnections) vezme až po
+# restartu; daemon-reload nestačí. try-restart nechá nespuštěný socket být
+# (ten zapne až enable --now níže). Běžící instance enginu restart socketu přežijí.
+for sock in "${sockets_changed[@]}"; do
+  log_info "Restarting changed socket: $sock"
+  run_sudo systemctl try-restart "$sock"
+done
 
 # --- Firewall: pustit dovnitř jen povolený zdroj ---
 # Porty se nechávají zavřené pro zbytek sítě — otevírá je rich rule vázaná na

@@ -65,14 +65,30 @@ service_running() {
 
 # PID of the running filter, however it was started (also the frozen Python one, by
 # hand). A stale file (crash, reboot leftovers are cleared with /run anyway) is rejected
-# by checking the cmdline.
+# by checking the cmdline exactly, as running_pid in matrix-cam-rs's src/control.rs does:
+# the program is matrix-cam-rs, or a python whose first non-option argument is
+# matrix-cam.py. (A substring match took a reused PID running, say,
+# `journalctl -u matrix-cam-rs` for the filter.)
 filter_pid() {
-  local pid
+  local pid arg prog script=""
+  local -a argv=()
   [[ -r "$PID_FILE" ]] || return 1
   pid=$(<"$PID_FILE")
   [[ "$pid" =~ ^[0-9]+$ ]] || return 1
-  [[ "$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null)" == *matrix-cam.py* ||
-    "$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null)" == *matrix-cam-rs* ]] || return 1
+  # 2>/dev/null before the < : a vanished PID must not print the redirect error
+  mapfile -d '' -t argv 2>/dev/null <"/proc/$pid/cmdline" || return 1
+  ((${#argv[@]})) || return 1
+  prog=${argv[0]##*/}
+  if [[ "$prog" != matrix-cam-rs ]]; then
+    [[ "$prog" == python* ]] || return 1
+    for arg in "${argv[@]:1}"; do
+      if [[ "$arg" != -* ]]; then
+        script=$arg
+        break
+      fi
+    done
+    [[ "${script##*/}" == matrix-cam.py ]] || return 1
+  fi
   echo "$pid"
 }
 

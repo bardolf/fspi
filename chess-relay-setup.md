@@ -49,26 +49,44 @@ nastaví hodnoty a **zahodí, co pošle klient**.
 `Threads`/`Hash`. `lc0-relay` má to jednodušší — lc0 umí všechny volby vzít
 z příkazové řádky, takže se nic neinjektuje a filtr jen zahazuje.
 
-U lc0 filtr navíc pokrývá volby, které berou **cestu do souborového systému**
-(`WeightsFile`, `ConfigFile`, `LogFile`, `SyzygyPath`) a `Backend`. Služba je
-dostupná po síti a bez toho by klient mohl přimět engine číst nebo zapisovat
-kamkoli.
+Oba filtry navíc zahazují volby, které berou **cestu do souborového systému**:
+u lc0 `WeightsFile`, `ConfigFile`, `LogFile`, `SyzygyPath` (a k tomu `Backend`,
+`BackendOptions`), u Stockfishe `Debug Log File`, `SyzygyPath`, `EvalFile`,
+`EvalFileSmall` a nestandardní příkaz `export_net <soubor>`. Služba je dostupná
+po síti a bez toho by klient mohl přimět engine číst nebo zapisovat kamkoli.
+Filtr nerozlišuje velikost písmen (Stockfish ani lc0 ji u jmen voleb neřeší).
+
+Obě služby navíc běží neprivilegovaně (`User=milan`). `stockfish@.service`
+má k tomu `ProtectSystem=strict`, `ProtectHome=read-only`, `PrivateTmp=yes`
+a `NoNewPrivileges=yes` — Stockfish nikam nezapisuje, takže je to zadarmo.
+
+`lc0-relay` k filtru přidává **watchdog nečinnosti**: když klient 15 minut
+(`LC0_IDLE_TIMEOUT`, výchozí 900 s) nepošle jediný řádek, relay zavře rouru
+a lc0 na EOF skončí. Důvod: ChessBase po vypnutí enginu nechá na notebooku
+běžet plink, takže spojení nikdy nedojde do EOF, a instance, která už jednou
+počítala, drží ROCm kontext a kartu na plném taktu (~7 W navíc). Stockfish
+watchdog záměrně nemá — nekonečná analýza (`go infinite`) bez dalšího vstupu
+od klienta je u něj běžná; mrtvé spoje u něj hlídá jen `MaxConnections`
+a keepalive na NASu.
 
 ## Rozdíly Lc0 proti Stockfishi
 
-Tři věci, ve kterých se lc0 záměrně odchyluje od zavedeného vzoru:
+Věci, ve kterých se lc0 liší:
 
-**Neběží jako root.** `lc0@.service` má `User=milan`. Root nepotřebuje —
-GPU zařízení (`/dev/kfd`, `/dev/dri/renderD128`) mají na Fedoře 44 práva `0666`.
-Kdyby ROCm někdy práva zpřísnil, je potřeba přidat uživatele do skupiny
-`render`. (`stockfish@.service` root zdědil historicky; klidně by mohl taky
-běžet neprivilegovaně.)
+**Práva ke GPU.** `lc0@.service` běží jako `User=milan` (stejně jako
+Stockfish). GPU zařízení (`/dev/kfd`, `/dev/dri/renderD128`) mají na Fedoře 44
+práva `0666`. Kdyby ROCm někdy práva zpřísnil, je potřeba přidat uživatele do
+skupiny `render`. Proto `lc0@.service` nemá `ProtectSystem=`/`PrivateTmp=`
+jako Stockfish — ROCm si cache a zařízení hledá po svém a tady se to netestovalo.
 
 **`MaxConnections=6`.** Aktivně hledající instance si nahraje vlastní kopii
 sítě do VRAM, takže víc než ~2 souběžné *partie* se na 8GB kartu nevejdou —
 nečinná instance ale drží jen ~12 MB. Původní strop 2 se ukázal jako
 nebezpečný: stačily dva mrtvé spoje a socket přestal přijímat úplně (viz
-„Engine error" níže). Stockfish žádný strop nemá, protože RAM je 46 GB.
+„Engine error" níže). `stockfish.socket` má stejný strop 6 — každá instance
+Stockfishe si bere 22 vláken a 8 GB hash, takže mrtvé spoje nesmí přibývat
+bez omezení. Změna `MaxConnections` se projeví až po restartu socketu;
+`setup.sh` ho restartuje sám, když se soubor `.socket` změnil.
 
 **Pomalý první tah.** Než lc0 vrátí první `bestmove`, staví ONNX graf a
 kompiluje ROCm kernely — desítky sekund. `uci` a `isready` odpoví hned, takže
@@ -149,9 +167,10 @@ ale lokální `nc 127.0.0.1 3457` na desktopu funguje.
    přestane přijímat, `nc` dostane odmítnuté spojení, stream se okamžitě zavře
    → **ChessBase to ohlásí jako chybu enginu.**
 
-Stockfish tím netrpěl jen proto, že `stockfish.socket` žádný strop nemá —
-mrtvé instance mu žraly RAM (a s `Hash=8192` to není málo), ale provoz
-neblokovaly.
+Stockfish tím dřív netrpěl jen proto, že `stockfish.socket` žádný strop
+neměl — mrtvé instance mu žraly RAM (a s `Hash=8192` to není málo), ale provoz
+neblokovaly. Dnes má strop 6 jako lc0, takže stejná diagnostika platí i pro
+port 3456.
 
 ### Opraveno
 
@@ -161,6 +180,10 @@ neblokovaly.
   `sudo sshd -T -C user=jachym-lc0,host=x,addr=1.2.3.4 | grep clientalive`.
 - **Desktop:** `MaxConnections` zvednuto z 2 na 6, aby jeden mrtvý spoj
   neznamenal výpadek. Není to náhrada za keepalive, jen rezerva.
+- **Desktop:** `lc0-relay` ukončí instanci po 15 minutách bez vstupu od
+  klienta (viz „Vynucení parametrů na serveru"), takže mrtvý spoj, kterému
+  keepalive nepomůže (plink na notebooku žije dál), slot uvolní nejpozději
+  po čtvrthodině.
 
 ### Diagnostika, kdyby se to vrátilo
 

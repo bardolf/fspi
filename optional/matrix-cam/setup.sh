@@ -58,7 +58,8 @@ while read -r kver; do
   log_warn "kernel-core $kver is installed without kernel-modules (pulled in by kernel-devel-matched) — completing it"
   pkgs=("kernel-$kver" "kernel-modules-$kver")
   $want_extra && pkgs+=("kernel-modules-extra-$kver")
-  run_sudo dnf install -y "${pkgs[@]}"
+  # </dev/null: dnf must not eat the rest of the loop's input (the kernel list)
+  run_sudo dnf install -y "${pkgs[@]}" </dev/null
 done < <(rpm -q --qf '%{VERSION}-%{RELEASE}.%{ARCH}\n' kernel-core)
 
 # Dracut v posttrans takhle přitaženého kernel-core může selhat a rpm to spolkne
@@ -215,6 +216,11 @@ if cmp -s "$BIN" "$HOME/.local/bin/matrix-cam-rs" 2>/dev/null; then
 else
   log_info "Installing $HOME/.local/bin/matrix-cam-rs"
   install -D -m 755 "$BIN" "$HOME/.local/bin/matrix-cam-rs"
+  # Not restarted from here: it may be in the middle of a call.
+  if systemctl --user is-active --quiet matrix-cam-rs.service 2>/dev/null; then
+    log_info "  matrix-cam-rs.service is running the old binary — restart it when convenient:"
+    log_info "    matrix-cam off && matrix-cam on"
+  fi
 fi
 
 # --- `matrix-cam` command (~/.local/bin, on PATH) ---

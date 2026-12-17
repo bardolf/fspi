@@ -1,10 +1,11 @@
 [Unit]
 Description=Záloha genealogie (stromy, snímky, Gramps Web) na NAS server:/media/disk3/zaloha-genealogie
-After=network-online.target docker.service
-Wants=network-online.target
 
 [Service]
 Type=oneshot
+# Uživatelský manažer nevidí systémové network-online.target, takže After=/Wants=
+# na něj nic nedělají — počkat na síť (max 60 s) přímo před během.
+ExecStartPre=/usr/bin/nm-online -q -t 60
 ExecStart=%h/projects/fspi/optional/zaloha-genealogie/zaloha-genealogie.sh
 Nice=10
 IOSchedulingClass=idle

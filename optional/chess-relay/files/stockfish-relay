@@ -1,8 +1,16 @@
 #!/bin/bash
 T="${SF_THREADS:-22}"     # z 24 vláken (fyzických jader je 12; uprav dle chuti)
 H="${SF_HASH:-8192}"      # MB hash (máš 46 GB RAM)
+
+# Služba je dostupná po síti, takže klient nesmí přenastavit volby, které berou
+# cestu do souborového systému (Debug Log File, SyzygyPath, EvalFile,
+# EvalFileSmall), ani poslat nestandardní `export_net <soubor>`, který zapisuje
+# síť na disk. Threads a Hash si držíme serverově. Stockfish porovnává jména
+# voleb bez ohledu na velikost písmen a mezery mezi slovy slučuje — proto -i
+# a [[:space:]]+ mezi slovy "Debug Log File".
+BLOCKED='^[[:space:]]*(setoption[[:space:]]+name[[:space:]]+(Threads|Hash|Debug[[:space:]]+Log[[:space:]]+File|SyzygyPath|EvalFile|EvalFileSmall)([[:space:]]|$)|export_net([[:space:]]|$))'
 {
   printf 'setoption name Threads value %s\n' "$T"
   printf 'setoption name Hash value %s\n'    "$H"
-  grep --line-buffered -ivE '^[[:space:]]*setoption[[:space:]]+name[[:space:]]+(Threads|Hash)[[:space:]]'
+  grep --line-buffered -ivE "$BLOCKED"
 } | /usr/bin/stockfish

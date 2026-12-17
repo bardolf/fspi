@@ -6,3 +6,13 @@ ExecStart=/usr/local/bin/stockfish-relay
 StandardInput=socket
 StandardOutput=socket
 StandardError=journal
+# Stejně jako lc0@.service neběží jako root — služba je dostupná po síti
+# a Stockfish nic privilegovaného nepotřebuje.
+User=milan
+Group=milan
+# Engine nikam nezapisuje (Debug Log File / export_net filtruje relay),
+# takže souborový systém může být jen pro čtení.
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
