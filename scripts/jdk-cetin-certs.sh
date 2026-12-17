@@ -3,7 +3,7 @@
 # a systémový /etc/pki nečte, takže bez toho Java nevěří artifactory.cetin,
 # devops.cetin ani Harboru (makalu README: "Add CETIN CA certificates").
 #
-# Zdroj certifikátů jsou systémové kotvy, kam je dává fspi step 00d
+# Zdroj certifikátů jsou systémové kotvy, kam je dává fspi step 00b
 # (files/certs/*.crt) — skript tak nezávisí na tom, kde leží repo.
 # Spouští ho mise hook postinstall (config/mise/config.toml), step 19d a dá
 # se pustit ručně kdykoli; co už v JDK je (podle otisku SHA-256), přeskočí.
@@ -25,7 +25,7 @@ shopt -s nullglob nocaseglob
 certs=("$ANCHORS"/*cetin*.crt)
 shopt -u nocaseglob
 if ((${#certs[@]} == 0)); then
-  exit 0 # stroj bez CETIN CA (step 00d neproběhl) — není co přidávat
+  exit 0 # stroj bez CETIN CA (step 00b neproběhl) — není co přidávat
 fi
 
 if (($# > 0)); then

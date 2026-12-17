@@ -124,7 +124,11 @@ wait_for_server() {
 my_id() {
   local id
   id=$(rustdesk --get-id 2>/dev/null | tr -d '[:space:]') || true
-  [[ -n "$id" ]] && printf '%s\n' "$id"
+  # Always 0: callers run it as id=$(my_id) under set -e and fall back to "unknown".
+  if [[ -n "$id" ]]; then
+    printf '%s\n' "$id"
+  fi
+  return 0
 }
 
 # --- modes ---------------------------------------------------------------

@@ -12,12 +12,6 @@ CERT="/home/milan/work/cetin/vpn/nemecm.crt.pem"
 KEY="/home/milan/work/cetin/vpn/nemecm.key.pem"
 CAFILE="/home/milan/work/cetin/vpn/cacerts/complete-with-defaults.crt"
 
-# Původní DNS uložíme pro obnovu
-ORIG_DNS=$(resolvectl status | awk '/DNS Servers:/ {print $3}' | head -n1)
-ORIG_DOMAIN=$(resolvectl status | awk '/DNS Domain:/ {print $3}' | head -n1)
-
-echo "Původní DNS: $ORIG_DNS, původní domain: $ORIG_DOMAIN"
-
 # Spustíme openconnect s vpn-slice na pozadí
 openconnect --protocol=anyconnect $VPN_SERVER \
   --cafile=$CAFILE \
@@ -42,6 +36,12 @@ openconnect --protocol=anyconnect $VPN_SERVER \
 VPN_PID=$!
 echo "Čekám, až se vytvoří tun0..."
 while ! ip link show tun0 &>/dev/null; do
+  if ! kill -0 "$VPN_PID" 2>/dev/null; then
+    wait "$VPN_PID"
+    rc=$?
+    echo "❌ openconnect exited (status $rc) before tun0 came up" >&2
+    exit 1
+  fi
   sleep 1
 done
 echo "tun0 existuje, čekám na inicializaci vpn-slice..."
@@ -64,13 +64,6 @@ resolvectl domain tun0 cetin ad.cetin \
 
 echo "VPN připojena a DNS nastavena."
 
-# Po odpojení VPN obnovíme původní DNS
-wait $VPN_PID
-echo "VPN odpojena, obnovuji původní DNS..."
-if [ -n "$ORIG_DNS" ]; then
-  sudo resolvectl dns tun0 $ORIG_DNS
-fi
-if [ -n "$ORIG_DOMAIN" ]; then
-  sudo resolvectl domain tun0 $ORIG_DOMAIN
-fi
-echo "Hotovo."
+# DNS a domény visí na tun0, takže s odpojením VPN zmizí samy — není co obnovovat.
+wait "$VPN_PID"
+echo "VPN odpojena."

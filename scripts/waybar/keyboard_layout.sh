@@ -27,5 +27,10 @@ emit() {
 while true; do
   emit "$(get_layout)"
   # Wait for an input event (instant) or 10 s timeout (fallback poll)
-  timeout 10 swaymsg -t subscribe '["input"]' > /dev/null 2>&1 || true
+  timeout 10 swaymsg -t subscribe '["input"]' > /dev/null 2>&1
+  rc=$?
+  # 124 = the 10 s fallback poll; any other failure returned at once, so don't spin
+  if ((rc != 0 && rc != 124)); then
+    sleep 1
+  fi
 done

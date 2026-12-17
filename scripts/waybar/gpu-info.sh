@@ -14,13 +14,23 @@
 # Sensor numbering is not stable across boots (hwmon3 here, hwmon2 elsewhere),
 # so match on the driver name instead of a fixed path. Cached because the glob
 # walk is the most expensive part of the whole script.
+# Caches live in the private runtime dir, and their content is checked anyway.
+CACHE_DIR="${XDG_RUNTIME_DIR:-/tmp}"
+
+# Plain non-negative integer (sysfs values feed bash arithmetic).
+is_uint() {
+  [[ "$1" =~ ^[0-9]+$ ]]
+}
+
 find_amdgpu_hwmon() {
-  local cache_file="/tmp/waybar-gpu-hwmon-$USER"
+  local cache_file="$CACHE_DIR/waybar-gpu-hwmon-$USER"
   if [[ -f "$cache_file" ]]; then
     local cached
-    cached=$(cat "$cache_file" 2>/dev/null)
-    # Revalidate: a stale path after reboot must not silently blank the module.
-    if [[ -n "$cached" && -f "$cached/temp1_input" ]]; then
+    cached=$(head -n1 "$cache_file" 2>/dev/null)
+    # Revalidate: a stale path after reboot must not silently blank the module,
+    # and only an amdgpu hwmon directory under /sys counts.
+    if [[ "$cached" =~ ^/sys/class/drm/card[0-9]+/device/hwmon/hwmon[0-9]+$ \
+          && -f "$cached/temp1_input" ]]; then
       echo "$cached"
       return 0
     fi
@@ -31,7 +41,12 @@ find_amdgpu_hwmon() {
     [[ -d "$hwmon" ]] || continue
     [[ -f "$hwmon/name" ]] || continue
     if [[ "$(cat "$hwmon/name" 2>/dev/null)" == "amdgpu" ]]; then
-      echo "$hwmon" | tee "$cache_file" >/dev/null
+      local tmp
+      if tmp=$(mktemp "$cache_file.XXXXXX" 2>/dev/null); then
+        if ! { printf '%s\n' "$hwmon" >"$tmp" && mv -f "$tmp" "$cache_file"; }; then
+          rm -f "$tmp"
+        fi
+      fi
       echo "$hwmon"
       return 0
     fi
@@ -54,6 +69,7 @@ read_temp_by_label() {
       [[ -f "$input" ]] || return 1
       local millideg
       millideg=$(cat "$input" 2>/dev/null) || return 1
+      [[ "$millideg" =~ ^-?[0-9]+$ ]] || return 1
       echo $(( (millideg + 500) / 1000 ))
       return 0
     fi
@@ -73,7 +89,7 @@ power_w="N/A"
 for pf in "$HWMON/power1_average" "$HWMON/power1_input"; do
   if [[ -f "$pf" ]]; then
     micro=$(cat "$pf" 2>/dev/null)
-    if [[ -n "$micro" && "$micro" -gt 0 ]]; then
+    if is_uint "$micro" && ((micro > 0)); then
       power_w=$(( (micro + 500000) / 1000000 ))
       break
     fi
@@ -90,6 +106,8 @@ vram_total_mib=0
 if [[ -f "$CARD_DEV/mem_info_vram_used" && -f "$CARD_DEV/mem_info_vram_total" ]]; then
   used_b=$(cat "$CARD_DEV/mem_info_vram_used" 2>/dev/null || echo 0)
   total_b=$(cat "$CARD_DEV/mem_info_vram_total" 2>/dev/null || echo 0)
+  is_uint "$used_b" || used_b=0
+  is_uint "$total_b" || total_b=0
   vram_used_mib=$(( used_b / 1048576 ))
   vram_total_mib=$(( total_b / 1048576 ))
 fi
@@ -104,7 +122,7 @@ fan_rpm=""
 [[ -f "$HWMON/fan1_input" ]] && fan_rpm=$(cat "$HWMON/fan1_input" 2>/dev/null)
 
 # GPU model — lspci is comparatively slow, so cache it for the session.
-name_cache="/tmp/waybar-gpu-name-$USER"
+name_cache="$CACHE_DIR/waybar-gpu-name-$USER"
 if [[ -s "$name_cache" ]]; then
   gpu_name=$(cat "$name_cache")
 else

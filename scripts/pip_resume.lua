@@ -52,6 +52,8 @@ mp.register_event("end-file", function(event)
   -- "quit"/"stop" znamená uživatele; navazujeme jen na konec snímku a chyby.
   if event.reason ~= "eof" and event.reason ~= "error" then return end
   if not (url and helper and snapshot) then return end
+  -- Jen http(s): helper URL předává yt-dlp (a sám ho ještě jednou ověří).
+  if not url:match("^https?://") then return end
 
   -- Když jsme se od posledního navázání nikam nedostali, přenos buď skončil,
   -- nebo se zasekl. Pár pokusů s pauzou, pak to vzdáme.

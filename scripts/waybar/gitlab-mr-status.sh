@@ -12,7 +12,8 @@
 #
 # Also leaves the same MRs, with their URLs, in $TMPDIR_BASE/menu.tsv for the
 # rofi picker gitlab-mr-menu.sh (waybar click, $mod+m), and $TMPDIR_BASE/unreachable
-# while the last try failed (VPN down), so the picker can say so.
+# while the last try failed, with the reason in it (VPN down, token expired), so
+# the picker can say so.
 
 set -euo pipefail
 
@@ -29,10 +30,63 @@ cleanup() {
     rm -rf "$WORK_DIR"
 }
 
+# An HTTP status in glab's stderr means GitLab did answer, so it is not the VPN.
 output_error() {
-    touch "$UNREACHABLE_FILE"
-    printf '{"text":" N/A","tooltip":"GitLab unreachable (VPN down?)","class":"error"}\n'
+    local status reason
+    status=$(cat "$WORK_DIR"/*.err 2>/dev/null | grep -oE -m1 'HTTP [0-9]{3}' | head -n1 || true)
+    case "$status" in
+        "")         reason="GitLab unreachable (VPN down?)" ;;
+        "HTTP 401") reason="GitLab token expired or invalid (glab auth login --hostname $GITLAB_HOST)" ;;
+        *)          reason="GitLab error ($status)" ;;
+    esac
+    printf '%s\n' "$reason" > "$UNREACHABLE_FILE"
+    printf '{"text":" N/A","tooltip":"%s","class":"error"}\n' "$reason"
     exit 0
+}
+
+# Every glab call gets a deadline: on a hung VPN it would otherwise block the bar.
+gl_api() {
+    timeout 10 glab api --hostname "$GITLAB_HOST" "$@"
+}
+
+# Waits for every given PID; returns 1 if any of them failed.
+wait_all() {
+    local p rc=0
+    for p in "$@"; do
+        wait "$p" || rc=1
+    done
+    return "$rc"
+}
+
+# Waits for the per-MR fetches in pids[]/files[]. A fetch GitLab answered with
+# a 4xx (no access to one project's approvals, MR merged meanwhile) counts as
+# before: that MR is just shown without the data. Any other failure (timeout,
+# network drop, broken JSON) fails the run, so a half result is never published.
+wait_fetches() {
+    local i f rc=0
+    for i in "${!pids[@]}"; do
+        f=${files[$i]}
+        if wait "${pids[$i]}"; then
+            all_json "$f" 2>/dev/null || rc=1
+        elif grep -qE 'HTTP 4[0-9]{2}' "${f%.json}.err" 2>/dev/null; then
+            # Answered: keep its status out of output_error's reason.
+            rm -f "$f" "${f%.json}.err"
+        else
+            rc=1
+        fi
+    done
+    return "$rc"
+}
+
+# Fails unless every given file parses as JSON. A fetch that broke halfway
+# (network drop) must not be counted as "not approved yet".
+all_json() {
+    python3 -c '
+import json, sys
+for path in sys.argv[1:]:
+    with open(path) as fh:
+        json.load(fh)
+' "$@"
 }
 
 # Create a unique working directory
@@ -48,15 +102,16 @@ trap cleanup EXIT
 # ============================================
 
 # Fetch reviewer MRs and my authored MRs in parallel
-glab api --hostname "$GITLAB_HOST" "groups/${GROUP}/merge_requests?state=opened&reviewer_username=${GITLAB_USER}&per_page=100" \
-    > "$WORK_DIR/reviewer_mrs.json" 2>/dev/null &
+gl_api "groups/${GROUP}/merge_requests?state=opened&reviewer_username=${GITLAB_USER}&per_page=100" \
+    > "$WORK_DIR/reviewer_mrs.json" 2> "$WORK_DIR/reviewer_mrs.err" &
 pid_reviewer=$!
 
-glab api --hostname "$GITLAB_HOST" "groups/${GROUP}/merge_requests?state=opened&author_username=${GITLAB_USER}&per_page=100" \
-    > "$WORK_DIR/author_mrs.json" 2>/dev/null &
+gl_api "groups/${GROUP}/merge_requests?state=opened&author_username=${GITLAB_USER}&per_page=100" \
+    > "$WORK_DIR/author_mrs.json" 2> "$WORK_DIR/author_mrs.err" &
 pid_author=$!
 
-wait "$pid_reviewer" "$pid_author" || output_error
+# `wait a b` would report only b's status, so wait for each.
+wait_all "$pid_reviewer" "$pid_author" || output_error
 
 # ============================================
 # Parse MR lists and fetch approvals
@@ -92,16 +147,16 @@ for pid, iid in sorted(seen):
 
 # Fetch approvals in parallel using a read loop from file (not pipe)
 pids=()
+files=()
 while read -r pid iid; do
-    glab api --hostname "$GITLAB_HOST" "projects/${pid}/merge_requests/${iid}/approvals" \
-        > "$WORK_DIR/approval_${pid}_${iid}.json" 2>/dev/null &
+    gl_api "projects/${pid}/merge_requests/${iid}/approvals" \
+        > "$WORK_DIR/approval_${pid}_${iid}.json" 2> "$WORK_DIR/approval_${pid}_${iid}.err" &
     pids+=($!)
+    files+=("$WORK_DIR/approval_${pid}_${iid}.json")
 done < "$WORK_DIR/approval_pairs.txt"
 
-# Wait for all approval fetches
-for p in "${pids[@]+"${pids[@]}"}"; do
-    wait "$p" || true
-done
+# Wait for all approval fetches; one lost to the network would show its MR as unapproved
+wait_fetches || output_error
 
 # ============================================
 # Fetch discussions for non-approved authored MRs
@@ -127,16 +182,16 @@ for m in author:
 " > "$WORK_DIR/need_discussions.txt" || output_error
 
 pids=()
+files=()
 while read -r pid iid; do
     [[ -z "$pid" ]] && continue
-    glab api --hostname "$GITLAB_HOST" "projects/${pid}/merge_requests/${iid}/discussions?per_page=100" \
-        > "$WORK_DIR/discussions_${pid}_${iid}.json" 2>/dev/null &
+    gl_api "projects/${pid}/merge_requests/${iid}/discussions?per_page=100" \
+        > "$WORK_DIR/discussions_${pid}_${iid}.json" 2> "$WORK_DIR/discussions_${pid}_${iid}.err" &
     pids+=($!)
+    files+=("$WORK_DIR/discussions_${pid}_${iid}.json")
 done < "$WORK_DIR/need_discussions.txt"
 
-for p in "${pids[@]+"${pids[@]}"}"; do
-    wait "$p" || true
-done
+wait_fetches || output_error
 
 # ============================================
 # Compute all 3 metrics and build output
@@ -263,13 +318,15 @@ entries = (
 )
 ref_w = max((len(m["ref"]) for _, _, m, _ in entries), default=0)
 MENU_FILE = os.environ["MENU_FILE"]
-with open(MENU_FILE + ".tmp", "w") as fh:
+# Temp file in this run's own WORK_DIR (same filesystem), so parallel runs don't share it.
+menu_tmp = f"{WORK_DIR}/menu.tsv"
+with open(menu_tmp, "w") as fh:
     for icon, label, m, note in entries:
         row = html.escape(f"{icon}  {label:<9}{m['ref']:<{ref_w}}  {m['title']}".replace("\t", " "))
         if note:
             row += f'<span alpha="55%">  · {html.escape(note)}</span>'
         fh.write(f"{row}\t{m['url']}\n")
-os.replace(MENU_FILE + ".tmp", MENU_FILE)
+os.replace(menu_tmp, MENU_FILE)
 try:
     os.remove(os.environ["UNREACHABLE_FILE"])
 except FileNotFoundError:

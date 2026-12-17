@@ -10,14 +10,16 @@ Match exec "test -r %d/.ssh/id_ed25519"
 Match exec "test -r %d/.ssh/id_rsa"
 	IdentityFile ~/.ssh/id_rsa
 
-# desktop: auto-routes — direct when on the home LAN (192.168.1.0/24) or when
-# the home VPN (vpn-home.sh, wg-home) routes it, via `server` (skybit.cz) when
-# away. The Match exec returns 0 (→ apply ProxyJump) only when this machine has
-# NO 192.168.1.x/24 address and 192.168.1.10 does not go via wg-home.
+# desktop: auto-routes — direct when on the home LAN or when the home VPN
+# (vpn-home.sh, wg-home) routes it, via `server` (skybit.cz) when away. "Home
+# LAN" is the same gateway-MAC test as `server` below: foreign networks use
+# 192.168.1.0/24 too, so an address in that range proves nothing. The Match exec
+# returns 0 (→ apply ProxyJump) only when 192.168.1.1 is not the home MikroTik
+# and 192.168.1.10 does not go via wg-home.
 Host desktop
 	HostName 192.168.1.10
 	User milan
-Match originalhost desktop exec "! ip -4 -o addr show | grep -qE 'inet 192.168.1.[0-9]+/24' && ! ip route get 192.168.1.10 | grep -q 'dev wg-home'"
+Match originalhost desktop exec "! ip neigh show 192.168.1.1 | grep -qi 74:4d:28:f1:71:bf && ! ip route get 192.168.1.10 | grep -q 'dev wg-home'"
 	ProxyJump server
 
 # Explicit overrides, in case auto-detection ever guesses wrong:
@@ -43,7 +45,9 @@ Host server
 	HostName skybit.cz
 	HostKeyAlias skybit.cz
 	User milan
-Host root@mig
+# `ssh root@mig`: Host matches only the host name, so this has to be a Match.
+# It runs until the next Host line.
+Match originalhost mig user root
         HostName celrtsd401.server.cetin
         User root
 Host mig

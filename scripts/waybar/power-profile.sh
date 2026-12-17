@@ -84,7 +84,8 @@ output_json() {
     local description="${PROFILE_DESCRIPTIONS[$profile]:-"Unknown profile"}"
     
     local text="${icon} ${profile}"
-    local tooltip="Power Profile: ${description}\nClick to switch profile"
+    # Real newline; jq --arg escapes it as \n in the JSON
+    local tooltip="Power Profile: ${description}"$'\n'"Click to switch profile"
     
     jq -nc \
         --arg text "$text" \

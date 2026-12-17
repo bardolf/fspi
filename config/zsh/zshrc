@@ -37,6 +37,10 @@ ZSH_AUTOSUGGEST_HIGHLIGHT_STYLE='fg=8'
 HISTSIZE=500000
 SAVEHIST=500000
 
+# Flatpak launcher aliases from steps/05_aliases.sh (shared with bash); the
+# aliases below come after, so they win on a name clash
+[ -f ~/.aliases ] && source ~/.aliases
+
 # Custom aliases
 alias k=kubectl
 alias open='xdg-open'
@@ -54,7 +58,7 @@ function y() {
        fi
        rm -f -- "$tmp"
 }
-export PATH="$HOME/.local/bin:$HOME/.bun/bin:$PATH"
+export PATH="$HOME/.local/bin:$HOME/.bun/bin:$PATH:$HOME/.cargo/bin"
 eval "$(zoxide init --cmd cd zsh)"
 eval "$(mise activate zsh)"
 

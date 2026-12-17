@@ -261,7 +261,9 @@ bindsym $mod+comma exec dunstctl close
 bindsym $mod+escape exec ~/scripts/menu_shutdown.sh
 
 
-assign [class="vivaldi"] workspace 1
+# Vivaldi (RPM) runs native Wayland: app_id, no class. Anchored, so the
+# vivaldi-<site>-Default webapp windows stay where they open.
+assign [app_id="^vivaldi-stable$"] workspace 1
 
 for_window [app_id="satty"] border pixel 2
 

@@ -29,12 +29,19 @@ LIVE_FORMAT="best[height<=?720]/best"
 # Malé okno, 720p stačí; vyšší rozlišení jen žere CPU.
 FORMAT="bestvideo[height<=?720]+bestaudio/best[height<=?720]/best"
 
+# URL ze schránky jde do mpv a yt-dlp; text začínající "--" by tam byl volbou
+# (--script=… spustí kód), takže jen http(s).
+is_web_url() {
+  [[ "$1" =~ ^https?:// ]]
+}
+
 # Playlist živého přenosu → statický VOD snímek. Volá i pip_resume.lua.
 write_snapshot() {
   local video_url="$1" out="$2" playlist_url
-  playlist_url=$(yt-dlp --no-warnings -f "$LIVE_FORMAT" -g "$video_url" 2>/dev/null | head -1)
-  [[ -n "$playlist_url" ]] || return 1
-  curl -fsS --max-time 20 "$playlist_url" -o "$out" || return 1
+  is_web_url "$video_url" || return 1
+  playlist_url=$(yt-dlp --no-warnings -f "$LIVE_FORMAT" -g -- "$video_url" 2>/dev/null | head -1)
+  is_web_url "$playlist_url" || return 1
+  curl -fsS --max-time 20 -o "$out" -- "$playlist_url" || return 1
   # MEDIA-SEQUENCE:0 = playlist má přenos od první sekundy. Když ne, je to
   # klouzavé okno (Twitch a spol.) a přepis na VOD by uřízl i to málo, co je
   # k dispozici — takový přenos se pustí normálně na živé hraně.
@@ -53,6 +60,11 @@ URL="${1:-$(wl-paste 2>/dev/null || true)}"
 
 if [[ -z "$URL" ]]; then
   notify-send -a pip "PiP" "Schránka je prázdná" 2>/dev/null || true
+  exit 1
+fi
+
+if ! is_web_url "$URL"; then
+  notify-send -a pip "PiP" "Not an http(s) URL" 2>/dev/null || true
   exit 1
 fi
 
@@ -84,11 +96,11 @@ play() {
 }
 
 play_direct() {
-  play "${MPV_OPTS[@]}" --ytdl-format="$FORMAT" "$URL"
+  play "${MPV_OPTS[@]}" --ytdl-format="$FORMAT" -- "$URL"
   exit
 }
 
-info=$(yt-dlp --no-warnings --print live_status --print title "$URL" 2>/dev/null) || info=""
+info=$(yt-dlp --no-warnings --print live_status --print title -- "$URL" 2>/dev/null) || info=""
 live_status=$(sed -n 1p <<<"$info")
 media_title=$(sed -n 2p <<<"$info")
 
@@ -112,4 +124,4 @@ play "${MPV_OPTS[@]}" \
   --demuxer-lavf-o-append=protocol_whitelist=file,http,https,tcp,tls,crypto \
   --script="$LUA" \
   --idle=yes --force-window=yes \
-  "$snapshot"
+  -- "$snapshot"

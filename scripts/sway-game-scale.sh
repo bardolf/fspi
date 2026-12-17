@@ -78,9 +78,11 @@ restore)
   leave_game_mode
   ;;
 toggle)
-  # The state file, not the current scale, is what decides: an output that is
-  # configured at scale 1 to begin with has nothing to restore.
-  if [[ -f "$STATE_FILE" ]]; then
+  # The state file decides, checked against the live scale: an output that is
+  # configured at scale 1 to begin with has nothing to restore, and after a
+  # `sway reload` in game mode the output is back at its configured scale while
+  # the state file is still there — that stale file must not eat a press.
+  if [[ -f "$STATE_FILE" ]] && is_unscaled; then
     leave_game_mode
   else
     enter_game_mode

@@ -13,7 +13,13 @@ set -euo pipefail
 PID_FILE="${XDG_RUNTIME_DIR:-/tmp}/sway-ffm-jetbrains.pid"
 if [[ -f "$PID_FILE" ]]; then
   prior=$(cat "$PID_FILE" 2>/dev/null || true)
-  if [[ -n "$prior" && "$prior" != "$$" ]]; then
+  # Only a PID that is still this script: after a crash or reboot the number
+  # may belong to something else by now.
+  prior_cmd=""
+  if [[ "$prior" =~ ^[0-9]+$ ]]; then
+    prior_cmd=$(tr '\0' ' ' <"/proc/$prior/cmdline" 2>/dev/null || true)
+  fi
+  if [[ "$prior" != "$$" && "$prior_cmd" == *sway-ffm-jetbrains.sh* ]]; then
     # Kill the prior's pipeline children (swaymsg/jq/while-subshell) before
     # the prior itself, otherwise they're reparented to init and keep firing
     # FFM toggles in parallel with the new watcher.

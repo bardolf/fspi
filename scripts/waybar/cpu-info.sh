@@ -32,14 +32,42 @@ get_cpu_usage() {
 # ============================================
 # Find CPU temperature source
 # ============================================
+# Cache in the private runtime dir; the content is still checked before use.
+CACHE_FILE="${XDG_RUNTIME_DIR:-/tmp}/waybar-cpu-temp-source-$USER"
+
+# Atomic write (temp file + mv), so a concurrent reader never sees half of it.
+write_cache() {
+  local tmp
+  tmp=$(mktemp "$CACHE_FILE.XXXXXX" 2>/dev/null) || return 0
+  if printf '%s\n' "$1" >"$tmp"; then
+    mv -f "$tmp" "$CACHE_FILE" 2>/dev/null || rm -f "$tmp"
+  else
+    rm -f "$tmp"
+  fi
+}
+
+# Valid cached source: "N/A" or an existing temperature file under /sys.
+valid_temp_source() {
+  [[ "$1" == "N/A" ]] && return 0
+  [[ "$1" =~ ^/sys/[A-Za-z0-9_./-]+$ && "$1" != *..* && -f "$1" ]]
+}
+
+found_source() {
+  write_cache "$1"
+  echo "$1"
+}
+
 find_cpu_temp_source() {
+  local cache_file="$CACHE_FILE" cached
   # Check cache first (valid for 60 seconds)
-  local cache_file="/tmp/waybar-cpu-temp-source-$USER"
   if [[ -f "$cache_file" ]]; then
     local cache_age=$(($(date +%s) - $(stat -c %Y "$cache_file" 2>/dev/null || echo 0)))
     if [[ $cache_age -lt 60 ]]; then
-      cat "$cache_file"
-      return 0
+      cached=$(head -n1 "$cache_file" 2>/dev/null) || cached=""
+      if valid_temp_source "$cached"; then
+        echo "$cached"
+        return 0
+      fi
     fi
   fi
 
@@ -47,8 +75,7 @@ find_cpu_temp_source() {
   for hwmon in /sys/class/hwmon/hwmon*/; do
     if [[ -f "${hwmon}name" ]] && [[ "$(cat "${hwmon}name" 2>/dev/null)" == "coretemp" ]]; then
       if [[ -f "${hwmon}temp1_input" ]]; then
-        echo "${hwmon}temp1_input" | tee "$cache_file" >/dev/null
-        cat "$cache_file"
+        found_source "${hwmon}temp1_input"
         return 0
       fi
     fi
@@ -58,8 +85,7 @@ find_cpu_temp_source() {
   for hwmon in /sys/class/hwmon/hwmon*/; do
     if [[ -f "${hwmon}name" ]] && [[ "$(cat "${hwmon}name" 2>/dev/null)" == "k10temp" ]]; then
       if [[ -f "${hwmon}temp1_input" ]]; then
-        echo "${hwmon}temp1_input" | tee "$cache_file" >/dev/null
-        cat "$cache_file"
+        found_source "${hwmon}temp1_input"
         return 0
       fi
     fi
@@ -67,14 +93,12 @@ find_cpu_temp_source() {
 
   # Priority 3: Fallback to thermal_zone0
   if [[ -f "/sys/class/thermal/thermal_zone0/temp" ]]; then
-    echo "/sys/class/thermal/thermal_zone0/temp" | tee "$cache_file" >/dev/null
-    cat "$cache_file"
+    found_source "/sys/class/thermal/thermal_zone0/temp"
     return 0
   fi
 
   # No temperature source found
-  echo "N/A" | tee "$cache_file" >/dev/null
-  echo "N/A"
+  found_source "N/A"
   return 1
 }
 
@@ -88,7 +112,9 @@ get_cpu_temp() {
   if [[ "$temp_source" == "N/A" ]] || [[ ! -f "$temp_source" ]]; then
     echo "N/A"
   else
-    local temp=$(cat "$temp_source" 2>/dev/null || echo "0")
+    local temp
+    temp=$(cat "$temp_source" 2>/dev/null) || temp=0
+    [[ "$temp" =~ ^-?[0-9]+$ ]] || temp=0
     echo $((temp / 1000))
   fi
 }

@@ -189,9 +189,11 @@ fi
 
 # Mic icons - Nerd Font
 # 󰍬 = mic, 󰍭 = mic muted
+# No microphone = empty in_vol: leave the mic part out instead of a bare "%"
+in_text=""
 if [[ "$in_vol" == "muted" ]]; then
     in_text="<span size=\"x-large\">󰍭</span>"
-else
+elif [[ -n "$in_vol" ]]; then
     in_text="󰍬 ${in_vol}%"
 fi
 
@@ -232,7 +234,10 @@ elif [[ -n "$usb_name" ]]; then
 fi
 
 # Combine output: volume | mic | [BT name] [battery]
-parts=("${out_text}" "${in_text}")
+parts=("${out_text}")
+if [[ -n "$in_text" ]]; then
+    parts+=("${in_text}")
+fi
 if [[ -n "$bt_text" ]]; then
     parts+=("${bt_text}")
 fi

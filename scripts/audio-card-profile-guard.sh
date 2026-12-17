@@ -83,10 +83,12 @@ cards_without_profile() {
   '
 }
 
+# pactl lists only the last type when given several, so ask once per type.
 streams_running() {
-  local n
-  n=$(pactl list short sink-inputs source-outputs 2>/dev/null | wc -l)
-  ((n > 0))
+  local inputs outputs
+  inputs=$(pactl list short sink-inputs 2>/dev/null | wc -l)
+  outputs=$(pactl list short source-outputs 2>/dev/null | wc -l)
+  ((inputs + outputs > 0))
 }
 
 # --- main ----------------------------------------------------------------

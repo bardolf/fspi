@@ -71,6 +71,7 @@ TAG_HEARTBEAT, TAG_BATTERY, TAG_HOST_TYPE = 0x0002, 0x000D, 0x002F
 HEARTBEAT_S = 3   # interval heartbeatu (aplikace JBL ~3 s)
 SILENCE_S = 10    # bez odpovědi tak dlouho = mrtvá relace, založit odběr znovu
 STATELESS_S = 45  # tak dlouho bez stavu = v liště "?" místo "…"
+STUCK_S = 10      # tak dlouho Bearer.LE1.Connect jen "In Progress" = zaseknutý, LE přes Device1.Connect
 TAG_ANC, TAG_AMBIENT, TAG_TALKTHRU = 0x0018, 0x0019, 0x001A
 NOISE_TAGS = {"anc": TAG_ANC, "ambient": TAG_AMBIENT, "talkthru": TAG_TALKTHRU}
 STATE_TAGS = (TAG_BATTERY, TAG_ANC, TAG_AMBIENT, TAG_TALKTHRU)
@@ -199,6 +200,13 @@ def control_ready(objs, dev):
                 and ifaces.get(DEVICE, {}).get("ServicesResolved"))
 
 
+def le_connected(bus, dev):
+    try:
+        return bool(dbus.Interface(bus.get_object(BLUEZ, dev), PROPS).Get(LE_BEARER, "Connected"))
+    except dbus.DBusException:
+        return False
+
+
 def has_gatt(objs, dev):
     return any(p.startswith(dev + "/") and GATT_SERVICE in i for p, i in objs.items())
 
@@ -293,11 +301,15 @@ class Watcher:
         self.last_rx = 0.0
         self.silent = 0   # kolikrát po sobě relace oněměla
         self.stateless_since = 0.0  # od kdy není znám stav (0 = je znám)
+        self.stuck_since = 0.0  # od kdy Bearer.LE1.Connect vrací jen "In Progress"
         self.retry_at = 0.0
         self.retry_timer = None
         self.backoff = 0
         self.last_line = None
         self.pending = None
+        # Waybar je přímý rodič; po jeho pádu by sirotek o mrtvé rouře věděl až při
+        # dalším výpisu a do té doby držel BLE kanál vedle nové instance.
+        self.parent = os.getppid()
         cycle = " → ".join(MODES[m][1] for m in cycle_modes())
         self.hint = f"Click: {cycle}\nRight click: TalkThru · middle click: Off"
         bus.add_signal_receiver(self._props_changed, "PropertiesChanged", PROPS, BLUEZ,
@@ -314,6 +326,13 @@ class Watcher:
             self.pending = GLib.idle_add(self._reconcile)
 
     def _tick(self):
+        if os.getppid() != self.parent:
+            self.loop.quit()
+            try:
+                log("waybar is gone, exiting")
+            except OSError:  # stderr mohl odejít s waybarem
+                pass
+            return False
         self.schedule()
         return True
 
@@ -354,7 +373,7 @@ class Watcher:
             self._release_le()
             self._cancel_retry()
             self.dev, self.status, self.error = dev, None, ""
-            self.backoff, self.retry_at, self.silent = 0, 0.0, 0
+            self.backoff, self.retry_at, self.silent, self.stuck_since = 0, 0.0, 0, 0.0
             self.stateless_since = time.monotonic()
             self.name = str(objs[dev][DEVICE].get("Alias", "JBL")) if dev else ""
         if dev and not self.link and self.status != "unsupported":
@@ -369,6 +388,8 @@ class Watcher:
             return
         if time.monotonic() < self.retry_at:
             return
+        if ifaces[LE_BEARER].get("Connected"):
+            self.stuck_since = 0.0
         rx, tx = find_chars(objs, self.dev)
         if control_ready(objs, self.dev) and rx and tx:
             try:
@@ -393,17 +414,19 @@ class Watcher:
             return
         self.status = "connecting"
         dev = self.dev
+        stuck = self.stuck_since and time.monotonic() - self.stuck_since > STUCK_S
+        iface = DEVICE if stuck else LE_BEARER  # proč Device1, viz _le_done
         try:
-            dbus.Interface(self.bus.get_object(BLUEZ, dev), LE_BEARER).Connect(
-                reply_handler=lambda: self._le_done(dev),
-                error_handler=lambda e: self._le_done(dev, e),
+            dbus.Interface(self.bus.get_object(BLUEZ, dev), iface).Connect(
+                reply_handler=lambda: self._le_done(dev, iface),
+                error_handler=lambda e: self._le_done(dev, iface, e),
                 timeout=60)
         except dbus.DBusException as e:
             self._failed(e.get_dbus_message())
             return
         self.connecting = True
 
-    def _le_done(self, dev, error=None):
+    def _le_done(self, dev, iface, error=None):
         self.connecting = False
         if dev != self.dev:
             # Mezitím se zařízení změnilo/odpojilo; LE, které se právě otevřelo, nenechat viset.
@@ -411,10 +434,34 @@ class Watcher:
                 self._le_disconnect(dev)
             self.schedule()
             return
-        if error is None:
+        if iface == LE_BEARER and (error is None
+                                   or error.get_dbus_name() != "org.bluez.Error.InProgress"):
+            # Bearer.LE1.Connect odpověděl něčím jiným než InProgress — nevisí, takže další
+            # chyby (sluchátka mimo dosah) už nejsou "stuck".
+            self.stuck_since = 0.0
+        if iface == DEVICE:
+            # Device1.Connect volí bearer sám: dokud nejsou spojené zvukové profily, připojuje
+            # BR/EDR a LE neotevře — rozhoduje, jestli LE opravdu stojí.
+            if not le_connected(self.bus, dev):
+                self._failed(f"Device1.Connect: {error.get_dbus_message()}" if error else
+                             "Bearer.LE1.Connect stuck 'In Progress' and Device1.Connect "
+                             "did not open LE (sudo systemctl restart bluetooth)")
+                self.schedule()
+                return
+            if error is None:
+                self.opened_le = True
+        elif error is None:
             self.opened_le = True
         elif error.get_dbus_name() == "org.bluez.Error.InProgress":
             # LE právě otevírá někdo jiný (CLI po kliknutí) — počkat, ne se točit dokola.
+            # BlueZ 5.88 ale po Connectu, který hned selže (třeba "Operation already in
+            # progress", když LE zrovna otevírá sám BlueZ), nechá požadavek viset a každý další
+            # Bearer.LE1.Connect odmítá jako InProgress, dokud LE neotevře někdo jiný (upstream
+            # 89a7a7cad5 "bearer: Fix Connect refused as in progress after a failed attempt").
+            # Device1.Connect tu chybu nemá: u zařízení se spojeným zvukem otevře LE a tím
+            # visící požadavek uvolní — po STUCK_S ho _connect_control použije místo něj.
+            if not self.stuck_since:
+                self.stuck_since = time.monotonic()
             self.retry_at = time.monotonic() + 2
             self._cancel_retry()
             self.retry_timer = GLib.timeout_add_seconds(2, self._retry)
@@ -607,8 +654,9 @@ def open_control(bus):
             dbus.Interface(bus.get_object(BLUEZ, dev), LE_BEARER).Connect(timeout=60)
             opened = True
         except dbus.DBusException as e:
-            if e.get_dbus_name() not in ("org.bluez.Error.AlreadyConnected",
-                                         "org.bluez.Error.InProgress"):
+            if e.get_dbus_name() == "org.bluez.Error.InProgress":
+                opened = connect_le_in_progress(bus, dev)
+            elif e.get_dbus_name() != "org.bluez.Error.AlreadyConnected":
                 raise CliError(f"cannot open the control channel: {e.get_dbus_message()}") from e
     deadline = time.monotonic() + 20
     while time.monotonic() < deadline:
@@ -622,6 +670,22 @@ def open_control(bus):
     if not control_ready(objs, dev):
         raise CliError("the control channel (BLE) did not come up")
     raise CliError("headphones have no JBL control service (not a Protocol4 model?)")
+
+
+def connect_le_in_progress(bus, dev):
+    """Bearer.LE1.Connect said "In Progress": LE is being opened by the waybar module — or
+    BlueZ 5.88 is stuck on an earlier failed Connect (see Watcher._le_done), then Device1.Connect
+    opens it. -> whether this call opened LE."""
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        if le_connected(bus, dev):
+            return False
+        time.sleep(0.2)
+    try:
+        dbus.Interface(bus.get_object(BLUEZ, dev), DEVICE).Connect(timeout=30)
+    except dbus.DBusException:
+        return False  # LE přece jen otevírá někdo jiný; dočká se smyčka v open_control
+    return le_connected(bus, dev)
 
 
 def disconnect_le(bus, dev):

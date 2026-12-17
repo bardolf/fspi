@@ -16,9 +16,14 @@ if [[ -n "$ART_URL" ]]; then
   if [[ "$ART_URL" =~ ^file:// ]]; then
     ICON_PATH="${ART_URL#file://}"
   else
-    # stáhnout přes curl/wget
-    ICON_PATH="/tmp/now_playing_album.png"
-    curl -sSL "$ART_URL" -o "$ICON_PATH"
+    # stáhnout přes curl do soukromého runtime adresáře; když to selže, bez ikony
+    # (jinak by zůstal obal předchozí skladby)
+    ICON_PATH="${XDG_RUNTIME_DIR:-/tmp}/now_playing_album.png"
+    if ! curl -fsSL --max-time 5 --proto '=https,http' --proto-redir '=https,http' \
+        -o "$ICON_PATH" -- "$ART_URL"; then
+      rm -f "$ICON_PATH"
+      ICON_PATH=""
+    fi
   fi
 fi
 

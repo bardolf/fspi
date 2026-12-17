@@ -10,6 +10,7 @@ mkdir -p "$OUTPUT_DIR"
 
 MODE="${1:-region}" # region | fullscreen | window
 TMPFILE="$(mktemp --suffix=.png)"
+trap 'rm -f "$TMPFILE"' EXIT
 
 # ---------------------------
 # HELPER FUNCTIONS
@@ -19,9 +20,10 @@ notify() {
 }
 
 get_windows() {
-  # Obtain approximate window rectangles (sway outputs clients with rects)
+  # Rectangles of the windows on screen: tiled and floating views (pid set),
+  # not containers, hidden workspaces or the scratchpad (visible == false)
   swaymsg -t get_tree |
-    jq -r '.. | objects | select(.type? == "con" and .window_rect?) |
+    jq -r '.. | objects | select((.type? == "con" or .type? == "floating_con") and .pid != null and .visible == true) |
         "\(.rect.x),\(.rect.y) \(.rect.width)x\(.rect.height)"'
 }
 
@@ -34,7 +36,7 @@ region)
   PID=$!
   sleep 0.1
   SELECTION=$(slurp 2>/dev/null || true)
-  kill $PID 2>/dev/null
+  kill "$PID" 2>/dev/null || true
   ;;
 fullscreen)
   SELECTION=$(swaymsg -t get_outputs | jq -r '.[] | select(.focused) | "\(.rect.x),\(.rect.y) \(.rect.width)x\(.rect.height)"')
@@ -44,7 +46,7 @@ window)
   PID=$!
   sleep 0.1
   SELECTION=$(get_windows | slurp -r 2>/dev/null || true)
-  kill $PID 2>/dev/null
+  kill "$PID" 2>/dev/null || true
   ;;
 *)
   echo "Usage: $0 [region|fullscreen|window]"
@@ -73,4 +75,3 @@ else
   notify "Screenshot copied to clipboard"
 fi
 
-rm -f "$TMPFILE"

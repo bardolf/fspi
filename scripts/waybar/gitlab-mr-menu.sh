@@ -4,15 +4,15 @@
 # filters. The last row opens the ni_group MR list sorted by GitLab.
 #
 # Reads the list gitlab-mr-status.sh leaves behind on every bar refresh (20 s),
-# so it comes up instantly. When the bar's last try failed (VPN down) the
-# header says so, with the time of the list shown. GitLab is asked here only
-# when nobody has tried for a while (bar not running).
+# so it comes up instantly. When the bar's last try failed (VPN down, token
+# expired) the header says why, with the time of the list shown. GitLab is asked
+# here only when nobody has tried for a while (bar not running).
 set -euo pipefail
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 MR_DIR="${XDG_RUNTIME_DIR:-/tmp}/waybar-gitlab-mrs"
 MENU_FILE="$MR_DIR/menu.tsv"
-UNREACHABLE_FILE="$MR_DIR/unreachable" # exists while the last try failed
+UNREACHABLE_FILE="$MR_DIR/unreachable" # exists while the last try failed, holds the reason
 GROUP_URL="https://devops.cetin/groups/it/ni_group/-/merge_requests?state=opened"
 STALE_AFTER=120
 
@@ -47,10 +47,12 @@ urls+=("$GROUP_URL")
 
 mesg="Enter: open in browser — Esc: close"
 if [[ -f "$UNREACHABLE_FILE" || ! -f "$MENU_FILE" ]]; then
+  reason=$(cat "$UNREACHABLE_FILE" 2>/dev/null || true)
+  reason=${reason:-GitLab unreachable (VPN down?)}
   if [[ -f "$MENU_FILE" ]]; then
-    mesg="<b>GitLab unreachable (VPN down?)</b> — list from $(date -r "$MENU_FILE" +%H:%M) — $mesg"
+    mesg="<b>$reason</b> — list from $(date -r "$MENU_FILE" +%H:%M) — $mesg"
   else
-    mesg="<b>GitLab unreachable (VPN down?)</b> — $mesg"
+    mesg="<b>$reason</b> — $mesg"
   fi
 elif ((n_mrs == 0)); then
   mesg="Nothing waiting on you — $mesg"
