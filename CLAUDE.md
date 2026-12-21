@@ -57,7 +57,8 @@ Three layers stacked top-down:
      fonts, TTY console font)
    - `10–19` tools fetched/built out of band (LazyVim, gsettings, Docker,
      vpn-slice, wayfreeze, Satty, yazi)
-   - `20–29` config deployment, color schemes, desktop entries, zsh
+   - `20–29` config deployment, color schemes, desktop entries, zsh, oo7
+     Secret Service
    - `30+` user scripts and finishing touches
 3. **`config/`, `scripts/`, `files/`** — payload. Mostly inert; deployed by a
    couple of dispatcher steps.

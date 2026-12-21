@@ -73,7 +73,8 @@ touches.
   mise `postinstall` hook in `config/mise/config.toml`, since Temurin ships its
   own `cacerts` and ignores the system trust store).
 - **20–29** — config files into `~/.config/` (nvim options included), color
-  schemes, desktop icons, zsh.
+  schemes, desktop icons, zsh, the oo7 Secret Service (keyring) for the sway
+  session.
 - **30+** — user scripts into `~/scripts/`, the audio card profile guard and
   the Teams presence watcher (systemd user units).
 
@@ -325,4 +326,19 @@ helpers). Conventions and code style are documented in `AGENTS.md`.
   `steps/06e_iscsi_mask.sh` masks the unit, so the reload is refused at once
   and no job is queued; it leaves a machine with targets in
   `/var/lib/iscsi/nodes` alone.
+- **Keyring after the Fedora 45 upgrade — oo7, not gnome-keyring**: the upgrade
+  replaces gnome-keyring with oo7, which nothing starts under sway:
+  `oo7-daemon.service` comes disabled, and unlike gnome-keyring it ships no
+  D-Bus activation file for `org.freedesktop.secrets`. libsecret then finds no
+  Secret Service and Vivaldi warns that it has no keystore and may lose data
+  (its passwords and cookies are encrypted with a key kept in the login
+  keyring). The sway package also still sends the Secret portal to the
+  `gnome-keyring` backend, so Flatpaks lose theirs. `steps/25_secret_service.sh`
+  enables and starts the daemon, and step 20 deploys
+  `config/xdg-desktop-portal/sway-portals.conf` with `Secret=oo7-portal`. The
+  keyring unlocks at the next sddm login (`pam_oo7` passes the password over
+  `$XDG_RUNTIME_DIR/oo7-pam.sock`); that first unlock migrates
+  `~/.local/share/keyrings/login.keyring` into `~/.local/share/keyrings/v1/`.
+  Until then the daemon logs "Failed to migrate v0 keyring 'login'" and keeps a
+  locked placeholder, which is expected.
 - No tests, no CI — validation is "run it on a Fedora Sway box."

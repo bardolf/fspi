@@ -164,6 +164,7 @@ CONFIG_PAIRS=(
   "config/yazi/theme.toml" "$HOME/.config/yazi/theme.toml"
   "config/yazi/plugins/smart-enter.yazi/main.lua" "$HOME/.config/yazi/plugins/smart-enter.yazi/main.lua"
   "config/mimeapps.list" "$HOME/.config/mimeapps.list"
+  "config/xdg-desktop-portal/sway-portals.conf" "$HOME/.config/xdg-desktop-portal/sway-portals.conf"
   "config/zsh/zshrc" "$HOME/.zshrc"
   "config/zsh/zshenv" "$HOME/.zshenv"
   "config/ssh/config" "$HOME/.ssh/config"
