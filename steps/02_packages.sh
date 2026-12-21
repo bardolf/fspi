@@ -58,6 +58,9 @@ PACKAGES=(
   ocrmypdf
   tesseract-langpack-ces
   ddcutil
+  # scripts/waybar/brightness.sh (panel na notebooku); jinak ho tahá jen
+  # sway-config-fedora, jehož 60-bindings-brightness.conf nahrazujeme.
+  brightnessctl
   lm_sensors
   git-secret
   meld

@@ -22,7 +22,7 @@
         "custom/cpu-info",
         "custom/memory-info",
         "custom/gpu-info",
-        "backlight",
+        "custom/brightness",
         "custom/inhibitor",
         "custom/keyboard",
         "battery",
@@ -134,10 +134,22 @@
         "format": "{temperatureC}°C {icon}",
         "format-icons": ["", "", ""]
     },
-    "backlight": {
-        // "device": "acpi_video1",
-        "format": "{percent}% {icon}",
-        "format-icons": ["🌑", "🌘", "🌗", "🌖", "🌕"]
+    // Jas místo vestavěného "backlight", který bez panelu v /sys/class/backlight
+    // (desktop s Dellem) ukazoval 0 %. Skript si vybere sám: notebook → panel
+    // přes brightnessctl, desktop → monitor přes DDC/CI (ddcutil), jinak
+    // nevypíše nic a modul se skryje. Kolečko a $mod+F1/F2 po 5 %; stav po
+    // změně obnoví skript přes SIGRTMIN+9 (exec-on-event vypnuté jako u
+    // inhibitoru), interval jen zachytí změnu tlačítky na monitoru.
+    "custom/brightness": {
+        "exec": "~/scripts/waybar/brightness.sh",
+        "return-type": "json",
+        "interval": 15,
+        "signal": 9,
+        "exec-on-event": false,
+        "format": "{text}% {icon}",
+        "format-icons": ["🌑", "🌘", "🌗", "🌖", "🌕"],
+        "on-scroll-up": "~/scripts/waybar/brightness.sh up",
+        "on-scroll-down": "~/scripts/waybar/brightness.sh down"
     },
     "battery": {
         // Pin to the laptop's real battery. On the desktop (no BAT0) the
