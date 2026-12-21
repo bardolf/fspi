@@ -61,7 +61,7 @@ touches.
   TLS-inspecting corporate networks), env vars, system upgrade, repos (RPM Fusion, Flathub,
   Vivaldi, Google Chrome, git-secret, Terra), package install, SELinux off, flatpaks,
   aliases, sysrq, swap off, earlyoom, sshd, firewall ports, timezone, VS Code,
-  fonts.
+  fonts, a larger TTY console font (Terminus 16×32).
 - **10–19** — LazyVim, gsettings, Docker, vpn-slice, wayfreeze, Satty, yazi,
   swaylock-effects (source build), Claude Code (native installer, self-updating; wires
   `scripts/claude-status-line-command.sh` into `~/.claude/settings.json` →
