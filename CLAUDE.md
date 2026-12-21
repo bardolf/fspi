@@ -53,8 +53,8 @@ Three layers stacked top-down:
    just sorting:
    - `00–09` base system (sudoers, CETIN CA certs — before the upgrade so dnf
      works behind TLS inspection —, env, upgrade, repos, packages, SELinux,
-     flatpaks, aliases, sysrq, swap, earlyoom, timezone, VS Code, fonts,
-     TTY console font)
+     flatpaks, aliases, sysrq, swap, earlyoom, iSCSI mask, timezone, VS Code,
+     fonts, TTY console font)
    - `10–19` tools fetched/built out of band (LazyVim, gsettings, Docker,
      vpn-slice, wayfreeze, Satty, yazi)
    - `20–29` config deployment, color schemes, desktop entries, zsh

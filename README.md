@@ -60,8 +60,8 @@ touches.
 - **00–09** — sudoers, CETIN CA certs (before the upgrade, so dnf works behind
   TLS-inspecting corporate networks), env vars, system upgrade, repos (RPM Fusion, Flathub,
   Vivaldi, Google Chrome, git-secret, Terra), package install, SELinux off, flatpaks,
-  aliases, sysrq, swap off, earlyoom, sshd, firewall ports, timezone, VS Code,
-  fonts, a larger TTY console font (Terminus 16×32).
+  aliases, sysrq, swap off, earlyoom, sshd, firewall ports, iscsi.service masked,
+  timezone, VS Code, fonts, a larger TTY console font (Terminus 16×32).
 - **10–19** — LazyVim, gsettings, Docker, vpn-slice, wayfreeze, Satty, yazi,
   swaylock-effects (source build), Claude Code (native installer, self-updating; wires
   `scripts/claude-status-line-command.sh` into `~/.claude/settings.json` →
@@ -312,4 +312,17 @@ helpers). Conventions and code style are documented in `AGENTS.md`.
   7881. The same `VARIANT_ID` switch hands Sway the server polkit policy, which is
   why `firewall-cmd` without sudo fails with "Authorization failed". The chess
   relay's rich rules (`optional/chess-relay`) are the only other opening.
+- **Login screen ~40 s late — iSCSI**: `udisks2-iscsi` pulls in
+  `iscsi-initiator-utils`, whose NetworkManager hook
+  (`dispatcher.d/04-iscsi`) runs `systemctl reload iscsi.service` whenever an
+  interface comes up. That reload job is ordered after `network-online.target`,
+  `remote-fs.target` is ordered after `iscsi.service`, and sddm waits for
+  `remote-fs.target` (via `systemd-user-sessions` → `plymouth-quit`). So the
+  login screen waits until the wired NIC has a DHCP lease, although
+  `iscsi.service` never runs (the reload of an inactive unit just fails).
+  `systemd-analyze critical-chain` hides the cause: it shows
+  `remote-fs-pre.target` long before `remote-fs.target` with nothing between.
+  `steps/06e_iscsi_mask.sh` masks the unit, so the reload is refused at once
+  and no job is queued; it leaves a machine with targets in
+  `/var/lib/iscsi/nodes` alone.
 - No tests, no CI — validation is "run it on a Fedora Sway box."
